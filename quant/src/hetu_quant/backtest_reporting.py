@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+from hetu_data.utils import _truthy
 
 from hetu_quant.backtest import TABLE_COLUMNS
 from hetu_quant.backtest_models import BacktestRef
@@ -333,6 +334,21 @@ def _published_table(run: Path, name: str) -> pd.DataFrame | None:
         return pd.read_parquet(path)
     except (OSError, ValueError, KeyError):
         return None
+
+
+def account_end_date(ref: BacktestRef, definition: dict) -> str | None:
+    """Use the execution calendar bundled with the publication to locate its final session."""
+    end = definition.get("end")
+    if end is None:
+        return None
+    calendar = _published_table(_run_dir(ref) / "bundle" / "tables", "calendar")
+    if calendar is not None and {"date", "is_trading_day"}.issubset(calendar):
+        dates = pd.to_datetime(calendar["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+        if dates.notna().all():
+            is_open = calendar["is_trading_day"].map(_truthy)
+            sessions = dates[dates.between(definition.get("start") or "", end) & is_open]
+            return sessions.max() if not sessions.empty else None
+    return end
 
 
 def _nav_values(rows: pd.DataFrame | None, column: str) -> dict[str, float] | None:

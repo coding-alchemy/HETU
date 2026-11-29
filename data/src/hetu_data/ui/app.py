@@ -9,6 +9,7 @@ from hetu_data.catalog import DataTaskStore
 from hetu_data.models import SnapshotRef
 from hetu_data.store import DataStore
 from hetu_data.ui.data_page import (
+    browsable_libraries,
     render_acquisition,
     render_archive,
     render_data_tasks,
@@ -26,7 +27,8 @@ def main():
     tasks = DataTaskStore(args.root)
     st.title("HETU 数据")
     st.caption("仅查询本地已发布数据；提交任务后需显式运行 worker。")
-    render_library(store)
+    libraries = browsable_libraries(store)
+    render_library(store, libraries=libraries)
     snapshots = [sid for sid, _ in store._published_manifests()]
     if snapshots:
         selected = st.selectbox("档案快照", snapshots, key="archive_snapshot")
@@ -38,7 +40,7 @@ def main():
         submit_data_plan(tasks, plan)
 
     render_acquisition(store, submit)
-    render_maintenance(store, submit)
+    render_maintenance(store, submit, libraries=libraries)
     render_data_tasks(tasks)
 
 

@@ -43,7 +43,7 @@ def render_after_close_form(store: DataStore, output_root: Path) -> None:
     with st.form("after_close_form"):
         source = st.selectbox("已发布本地输入", list(choices), key="after_close_source")
         day = st.date_input("请求交易日", value=date.today(), key="after_close_trade_date")
-        submitted = st.form_submit_button("生成并保存盘后结果", key="after_close_generate")
+        submitted = st.form_submit_button("生成并保存盘后结果", key="after_close_generate", type="primary")
     if submitted:
         try:
             ref = generate_after_close(store, choices[source], trade_date=day, output_root=output_root)
@@ -51,9 +51,16 @@ def render_after_close_form(store: DataStore, output_root: Path) -> None:
             st.error(f"盘后结果未发布。{error}")
         else:
             st.session_state["after_close_result"] = ref.result_id
-            st.success(f"盘后结果已保存 {ref.result_id}")
     if current := st.session_state.get("after_close_result"):
-        render_after_close_result(ExperimentStore(output_root).get_result(current), show_follow_up=False)
+        try:
+            ref = ExperimentStore(output_root).get_result(current)
+            render_after_close_result(ref, show_follow_up=False)
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            st.warning(f"盘后结果 {current} 无法重开。{error}。请重新加载或核对原发布。")
+        else:
+            st.success(f"已保存的盘后结果 {current}")
+            if st.button("打开已保存结果", key="after_close_view_saved"):
+                _open_result(current)
 
 
 def _table(rows, *, key, columns=None):

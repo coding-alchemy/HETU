@@ -14,6 +14,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+from pyarrow import ipc
 from streamlit.testing.v1 import AppTest
 
 from fixtures import SYNTHETIC_THEME_AUDIT, annotate_actions_coverage, make_case
@@ -201,8 +202,8 @@ def test_data_update_goes_through_job_queue(tmp_path, monkeypatch):
     assert not reopened.exception
     table = reopened.dataframe[0].value
     assert failed_job.job_id in set(table["任务号"].astype(str))
-    reasons = " ".join(str(value) for value in table["原因"].astype(str))
-    assert "免费源连接失败" in reasons
+    reopened.selectbox(key="job_detail").set_value(failed_job.job_id).run()
+    assert any("免费源连接失败" in item.value for item in reopened.warning)
 
     # 数据页仍如实显示最后成功旧时点，不冒充更新成功
     reopened.sidebar.radio[0].set_value("数据").run()
@@ -322,6 +323,33 @@ def test_separate_rankings_and_evidence(tmp_path, monkeypatch):
     text = _text(app)
     assert "行业榜" in text and "主题榜" in text, "两榜必须分开呈现"
     assert "共同基准" in text and "000300.SH" in text
+    assert "三年走势/回撤均相对该基准" not in text
+    assert "自身走势（起点 100）" in text
+    assert "距自身历史高点的回撤" in text
+    assert "相对共同基准走势" in text
+    assert any("指数点" in item.value and "个观测" in item.value for item in app.caption)
+    manifest = json.loads((root / "results" / complete.result_id / "result.json").read_text())
+    shown = next(item for item in (json.loads(element.value) for element in app.json)
+                 if isinstance(item, dict) and "有效参数" in item)
+    assert shown["有效参数"] == manifest["parameters"]
+    assert shown["提交参数覆盖项"] == manifest["definition"]["parameters"]
+    assert any(item.value == "席位上限 50" for item in app.caption)
+    assert any(item.value.startswith("评分权重") and item.value.count("25.00%") == 4 for item in app.caption)
+    publication = root / "results" / complete.result_id
+    boards = pd.read_parquet(publication / "boards.parquet")
+    first_board = boards.loc[(boards["board_kind"] == "industry") & boards["selected"], "board_id"].iloc[0]
+    series = pd.read_parquet(publication / "series.parquet")
+    board_series = series.loc[series["entity_id"] == first_board].sort_values("date")
+    first_charts = app.get("vega_lite_chart")[:3]
+    for chart, kind, scale in zip(
+        first_charts, ("price_indexed", "drawdown", "relative_bench"), (1, 100, 1), strict=True,
+    ):
+        displayed = ipc.open_stream(chart.proto.datasets[0].data.data).read_all().to_pandas()
+        original = board_series.loc[board_series["series_kind"] == kind]
+        assert displayed["date"].tolist() == original["date"].tolist()
+        pd.testing.assert_series_equal(
+            displayed["value"].reset_index(drop=True), (original["value"] * scale).reset_index(drop=True)
+        )
     assert "重复" in text
     assert "入选依据" in text, "无 LLM 也显示完整数值证据摘要"
     assert "观察／待人工判断" in text, "行业人工 Gate 不被网页修改"
@@ -897,8 +925,156 @@ def test_after_close_export_respects_origin_license(tmp_path, monkeypatch):
     current = _saved_after_close(later, root)
     assert current["previous"]["result_id"] == original["result_id"]
     ref = ExperimentStore(root).get_result(current["result_id"])
+    later.session_state["suggested_result"] = current["result_id"]
+    later.sidebar.radio(key="page_nav").set_value("结果与导出").run()
+    assert any("未获导出许可" in item.value for item in later.warning)
+    assert not any(button.key == "export_result" for button in later.button)
     with pytest.raises(PermissionError, match="未获导出许可"):
         export_result(ref, tmp_path / "export")
     revision = generate_after_close(free, source, trade_date=JAN, output_root=root, revision_of=original["result_id"])
     with pytest.raises(PermissionError, match="未获导出许可"):
         export_result(revision, tmp_path / "export")
+
+
+def test_platform_navigation_and_task_headings(tmp_path, monkeypatch):
+    monkeypatch.setenv("HETU_QUANT_ROOT", str(tmp_path))
+    page = AppTest.from_file(str(APP_PATH)).run()
+    assert page.sidebar.radio(key="page_nav").value == "任务列表"
+    assert tuple(page.sidebar.radio(key="page_nav").options) == app_module._PAGES
+    for name in app_module._PAGES:
+        page.sidebar.radio(key="page_nav").set_value(name).run()
+        heading = "因子试验工作台" if name == "因子库" else name
+        assert page.sidebar.radio(key="page_nav").value == name
+        assert [element.value for element in page.header].count(heading) == 1
+        assert any("量化研究" in str(element.value) for element in page.sidebar.get("html"))
+        assert any(element.label == "使用说明" for element in page.sidebar.expander)
+        assert not page.title and not page.exception
+    assert _jobs(tmp_path) == []
+
+
+def test_jobs_empty_state_and_selected_actions(tmp_path, monkeypatch):
+    monkeypatch.setenv("HETU_QUANT_ROOT", str(tmp_path))
+    page = AppTest.from_file(str(APP_PATH)).run()
+    assert any("暂无任务" in element.value for element in page.subheader)
+    assert not page.dataframe
+    page.button(key="jobs_to_research").click().run()
+    assert page.sidebar.radio(key="page_nav").value == "研究提交"
+    assert _jobs(tmp_path) == []
+
+    store = ExperimentStore(tmp_path)
+    definition = RankingDefinition(as_of=AS_OF, cutoff=CUTOFF, snapshot_id="synth", benchmark_id="csi300_price")
+    definition_id = store.save_definition("ranking", definition)
+    service = JobService(store)
+    parent = service.submit(definition_id, "selected-parent")
+    other = service.submit(definition_id, "other")
+    with store._connect() as conn:
+        conn.execute(
+            "UPDATE jobs SET state='failed', reason=?, progress=.3, created_at=?, updated_at=? WHERE job_id=?",
+            ("合成输入缺少指定字段", "2024-07-01T15:00:00+08:00", "2024-07-01T15:05:00+08:00", parent.job_id),
+        )
+
+    page.sidebar.radio(key="page_nav").set_value("任务列表").run()
+    page.selectbox(key="job_detail").set_value(parent.job_id).run()
+    assert any("合成输入缺少指定字段" in message.value for message in page.warning)
+    assert [c.value for c in page.metric if c.label in ("创建时间", "最近更新时间")] == [
+        "2024-07-01 15:00:00", "2024-07-01 15:05:00",
+    ]
+    page.button(key=f"retry::{parent.job_id}").click().run()
+    new = next(job for job in service.list() if job.retry_of_job_id == parent.job_id)
+    assert (new.definition_id, new.attempt) == (definition_id, parent.attempt + 1)
+    assert new.submission_id != parent.submission_id
+    assert service.get(other.job_id).state == "queued"
+
+
+def test_research_receipt_locates_exact_job(tmp_path, monkeypatch):
+    root, _ = _seed_root(tmp_path)
+    monkeypatch.setenv("HETU_QUANT_ROOT", str(root))
+    page = AppTest.from_file(str(APP_PATH)).run()
+    page.sidebar.radio(key="page_nav").set_value("研究提交").run()
+    page.text_input(key="research_as_of").set_value("2024-07-01T09:00:00+08:00").run()
+    displayed = json.loads(page.json[0].value)
+    assert "frozen_protocol" in displayed
+    page.button(key="check_qualification").click().run()
+    assert _jobs(root) == []
+    page.button(key="submit_job").click().run()
+    job, = _jobs(root)
+    saved = json.loads((root / "definitions" / f"{job.definition_id}.json").read_text())
+    assert displayed == saved["definition"]
+    page.run()
+    assert any(job.job_id in item.value for item in page.success)
+    page.button(key="research_open_job").click().run()
+    assert page.sidebar.radio(key="page_nav").value == "任务列表"
+    assert page.selectbox(key="job_detail").value == job.job_id
+    assert len(_jobs(root)) == 1
+
+
+def test_damaged_task_catalog_recovers_on_refresh(tmp_path, monkeypatch):
+    monkeypatch.setenv("HETU_QUANT_ROOT", str(tmp_path))
+    original = ExperimentStore(tmp_path).db_path
+    backup = original.with_suffix(".backup")
+    original.rename(backup)
+    original.write_bytes(b"not a SQLite database")
+    page = AppTest.from_file(str(APP_PATH)).run()
+    assert not page.exception and any("任务列表读取失败" in item.value for item in page.error)
+    backup.replace(original)
+    page.button(key="refresh_jobs").click().run()
+    assert not page.exception and any(item.value == "暂无任务" for item in page.subheader)
+
+
+def test_result_identity_and_failed_export(tmp_path, monkeypatch):
+    root, result = _seed_zero_seat_root(tmp_path)
+    monkeypatch.setenv("HETU_QUANT_ROOT", str(root))
+    page = AppTest.from_file(str(APP_PATH)).run()
+    page.session_state["suggested_result"] = result.result_id
+    page.sidebar.radio(key="page_nav").set_value("结果与导出").run()
+    assert any(result.result_id in c.value for c in page.caption)
+    page.button(key="export_result").click().run()
+    assert page.session_state["export_payload"][0] == result.result_id
+
+    def fail(*args):
+        raise OSError("合成导出失败")
+
+    monkeypatch.setattr("hetu_quant.reporting.export_result", fail)
+    page.button(key="export_result").click().run()
+    assert "export_payload" not in page.session_state
+    assert any(result.result_id in item.value and "合成导出失败" in item.value for item in page.error)
+    page.session_state["suggested_result"] = "missing-fixture-result"
+    page.run()
+    assert any("missing-fixture-result" in item.value for item in page.warning)
+    assert not page.exception and _jobs(root) == []
+
+
+def test_unreadable_ranking_details_preserve_usable_publication(tmp_path, monkeypatch):
+    root, result = _seed_zero_seat_root(tmp_path)
+    monkeypatch.setenv("HETU_QUANT_ROOT", str(root))
+    other = root / "results" / "z-broken-peer"
+    other.mkdir()
+    (other / "result.json").write_text("{")
+    page = AppTest.from_file(str(APP_PATH)).run()
+    page.sidebar.radio(key="page_nav").set_value("结果与导出").run()
+    assert not page.exception and page.selectbox(key="result_select").value == result.result_id
+    assert page.button(key="export_result")
+    (root / "results" / result.result_id / "boards.parquet").unlink()
+    page.run()
+    assert not page.exception
+    assert any("boards" in item.value and result.result_id in item.value for item in page.warning)
+    assert any("入选板块待证" in item.value for item in page.markdown)
+    assert not any(button.key == "export_result" for button in page.button)
+
+
+def test_research_recheck_failure_drops_previous_qualification(tmp_path, monkeypatch):
+    root, _ = _seed_root(tmp_path)
+    monkeypatch.setenv("HETU_QUANT_ROOT", str(root))
+    page = AppTest.from_file(str(APP_PATH)).run()
+    page.sidebar.radio(key="page_nav").set_value("研究提交").run()
+    page.button(key="check_qualification").click().run()
+    assert "research_qualification" in page.session_state
+
+    def fail(*args, **kwargs):
+        raise OSError("合成读取失败")
+
+    monkeypatch.setattr(DataStore, "qualify", fail)
+    page.button(key="check_qualification").click().run()
+    assert "research_qualification" not in page.session_state
+    assert any("合成读取失败" in item.value for item in page.error)
+    assert _jobs(root) == []

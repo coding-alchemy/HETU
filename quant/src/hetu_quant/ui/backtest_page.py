@@ -10,13 +10,16 @@ Streamlit 只组织交互：预览与 worker 共用 01 的 prepare_backtest 资�
 from __future__ import annotations
 
 import json
+import math
 import runpy
+import sqlite3
 import tempfile
 from copy import deepcopy
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import pandas as pd
 import streamlit as st
 
 from hetu_quant.backtest_data import prepare_backtest
@@ -25,10 +28,10 @@ from hetu_quant.backtest_models import (
     backtest_definition_from_dict,
     backtest_definition_to_dict,
 )
-from hetu_quant.backtest_reporting import compare_backtests, export_backtest, read_backtest
+from hetu_quant.backtest_reporting import account_end_date, compare_backtests, export_backtest, read_backtest
 from hetu_quant.experiments import ExperimentStore
 from hetu_quant.strategies import require_formal_protocol, strategy_method_label
-from hetu_quant.ui.app import _parse_cn, _submit
+from hetu_quant.ui.app import _parse_cn, _research_receipt, _submit
 
 CN_TZ_NAME = "Asia/Shanghai"
 
@@ -175,8 +178,9 @@ def _render_configuration(root: Path, store, experiments: ExperimentStore) -> No
         phase = st.selectbox("研究阶段", ("development_validation", "final"), key="bt_phase")
         trials = [row["trial_id"] for row in rows if row["phase"] == phase]
         trial_id = st.selectbox("预算内试验", trials, index=1, key="bt_trial")
-        for difference in payload.get("method_differences", []):
-            st.caption(difference)
+        with st.expander("研究协议与口径说明"):
+            for difference in payload.get("method_differences", []):
+                st.caption(difference)
     else:
         st.info("透明市值基准 universe_vw 的周/月机制验证：从合格历史池生成市值权重，"
                 "只证明信号与账户行为，经济结论为 not_evaluated；低波动研究使用正式月频协议。")
@@ -254,8 +258,8 @@ def _render_configuration(root: Path, store, experiments: ExperimentStore) -> No
         st.error(f"定义无效：{error}")
         return
 
-    st.subheader("冻结定义（提交后不可修改；修改请另存新定义）")
-    st.json(backtest_definition_to_dict(definition))
+    with st.expander("冻结定义（提交后不可修改；修改请另存新定义）"):
+        st.json(backtest_definition_to_dict(definition))
     st.caption(f"实际策略：{definition.strategy_id}；方法标签：{strategy_method_label(definition)}")
     st.caption("信号：收盘；成交：下一交易日开盘。")
     if st.button("检查资格与限制", key="bt_check_qualification"):
@@ -280,8 +284,11 @@ def _render_configuration(root: Path, store, experiments: ExperimentStore) -> No
     if preview_current:
         st.json(qualified[1])
     can_submit = stage == "mechanism" or (preview_current and qualified[1]["can_run"])
-    if st.button("提交任务", key="bt_submit_job", disabled=not can_submit):
-        _submit(experiments, "backtest", definition)
+    if not can_submit:
+        st.info("正式回测须由当前定义通过资格检查。")
+    if st.button("提交任务", key="bt_submit_job", disabled=not can_submit, type="primary"):
+        _submit(experiments, "backtest", definition, show_feedback=False)
+    _research_receipt("backtest")
 
 
 def _formal_payload(protocol_path: Path) -> dict:
@@ -298,7 +305,12 @@ def _preview_qualification(definition, store, bundle):
 
 
 def _render_representative(store, experiments, path: Path, *, entry: str) -> None:
-    from hetu_quant.backtest import read_representative_approval
+    from hetu_quant.backtest import (
+        _account_attempt_path,
+        account_attempt_available,
+        read_account_attempts,
+        read_representative_approval,
+    )
     from hetu_quant.data_research import require_representative_inputs
     from hetu_quant.jobs import JobService
 
@@ -306,19 +318,47 @@ def _render_representative(store, experiments, path: Path, *, entry: str) -> Non
         draft = json.loads(path.read_text(encoding="utf-8"))
         definition = backtest_definition_from_dict(draft["definition"])
         approval = read_representative_approval(definition, store.root)
+        submission_id = approval["submission_id"]
+        attempts = read_account_attempts(_account_attempt_path(store.root, submission_id))
+        service = JobService(experiments)
+        jobs = service.list()
+    except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as error:
+        st.error(f"代表任务定义或运行记录不可读：{error}")
+        return
+    used = max((attempt.get("actual_run_count", 0) for attempt in attempts or []), default=0)
+    approved = approval["run_count"]
+    remaining = max(0, approved - used)
+    st.caption(f"提交标识 {submission_id} · 批准 {approved} 次 · 已用 {used} 次 · 剩余 {remaining} 次")
+    related = set()
+    existing = None
+    for job in reversed(jobs):
+        if job.submission_id == submission_id or job.retry_of_job_id in related:
+            related.add(job.job_id)
+            existing = job
+    with st.expander("代表任务授权原件"):
+        st.json(approval)
+    if existing:
+        if st.button("查看原任务", key=f"bt_representative_job::{entry}"):
+            st.session_state.update(next_page="任务列表", suggested_job=existing.job_id)
+            st.rerun()
+        if remaining and account_attempt_available(attempts) and existing.state in (
+            "failed", "cancelled", "interrupted",
+        ):
+            st.caption("尚有未用额度，可在任务详情中按原定义重试。")
+        return
+    if not remaining or not account_attempt_available(attempts):
+        return
+    try:
         require_representative_inputs(approval, store.root)
     except (KeyError, OSError, TypeError, ValueError) as error:
         st.error(f"代表任务定义无效：{error}")
         return
-    st.json(approval)
     if st.button("提交已授权代表任务", key=f"bt_representative_submit::{entry}"):
         try:
-            service = JobService(experiments)
-            submission_id = approval["submission_id"]
-            existing = next((job for job in service.list() if job.submission_id == submission_id), None)
-            if existing and experiments.read_definition(existing.definition_id) != definition:
+            prior = next((job for job in service.list() if job.submission_id == submission_id), None)
+            if prior and experiments.read_definition(prior.definition_id) != definition:
                 raise ValueError("提交标识已关联其他定义")
-            definition_id = existing.definition_id if existing else experiments.save_definition("backtest", definition)
+            definition_id = prior.definition_id if prior else experiments.save_definition("backtest", definition)
             job = service.submit(definition_id, submission_id)
         except (TypeError, ValueError) as error:
             st.error(f"提交失败：{error}")
@@ -336,52 +376,155 @@ def _copy_execution_facts(payload: dict, *, frozen_trial: bool = False) -> dict:
     return facts
 
 
+_CONFIG_WIDGETS = (
+    "bt_stage", "bt_mode", "bt_pool", "bt_phase", "bt_trial", "bt_frequency", "bt_strategy", "bt_snapshot",
+    "bt_start", "bt_end", "bt_capital", "bt_benchmark", "bt_commission", "bt_min_commission",
+    "bt_slippage", "bt_lookback", "bt_as_of",
+    "bt_copy_source",
+)
+
+
 def render_backtest_page(root: Path, store) -> None:
     st.header("回测")
     experiments = ExperimentStore(root)
+    directed = st.session_state.pop("strategy_to_backtest", False)
+    incoming = st.session_state.pop("suggested_result", None)
+    if incoming is not None:
+        st.session_state.update(bt_view="查看已发布结果", bt_result_target=incoming)
+    elif st.session_state.pop("open_backtest_results", False):
+        st.session_state["bt_view"] = "查看已发布结果"
+    elif directed:
+        st.session_state["bt_view"] = "配置回测"
+    view = st.radio("回测视图", ("配置回测", "查看已发布结果"), key="bt_view", horizontal=True)
+    if view == "查看已发布结果":
+        _render_results(experiments)
+        return
+    draft = st.session_state.get("bt_config_draft", {})
+    for key in _CONFIG_WIDGETS:
+        if key not in st.session_state and key in draft:
+            st.session_state[key] = draft[key]
+    if directed:
+        # The directory has supplied the intended stage for this configuration.
+        st.session_state.pop("bt_qualification", None)
     try:
         _render_configuration(root, store, experiments)
     except (OSError, ValueError, KeyError, TypeError) as error:
         st.error(f"配置不可用：{error}")
-    _render_results(experiments)
+    st.session_state["bt_config_draft"] = {
+        key: st.session_state[key] for key in _CONFIG_WIDGETS if key in st.session_state
+    }
+
+
+def _recorded_commission(costs: pd.DataFrame, trades: pd.DataFrame) -> float | None:
+    if "cost_type" in costs:
+        commissions = costs.loc[costs["cost_type"] == "commission"]
+        if not commissions.empty:
+            if "amount" in commissions:
+                amounts = pd.to_numeric(commissions["amount"], errors="coerce")
+                if amounts.notna().all() and amounts.map(math.isfinite).all():
+                    return amounts.sum()
+            return None
+    # The engine emits cost rows only for nonzero charges. A nonempty fill trace
+    # with explicit zero commission on every row can establish the zero.
+    if {"qty", "commission"}.issubset(trades):
+        quantity = pd.to_numeric(trades["qty"], errors="coerce")
+        amounts = pd.to_numeric(trades["commission"], errors="coerce")
+        if (
+            quantity.notna().all() and quantity.map(math.isfinite).all() and quantity.gt(0).any()
+            and amounts.notna().all() and amounts.eq(0).all()
+        ):
+            return 0.0
+    return None
 
 
 def _render_results(experiments: ExperimentStore) -> None:
     st.subheader("回测结果")
     run_ids = experiments.list_backtests()
+    target = st.session_state.get("bt_result_target")
+    if target is not None:
+        if target in run_ids:
+            st.session_state["bt_result_select"] = target
+            st.session_state.pop("bt_result_target")
+        else:
+            st.session_state.pop("bt_export_payload", None)
+            st.warning(f"所请求的回测 {target} 无法读取。可返回来源任务或选择其他运行。")
+            if st.button("返回任务", key="bt_missing_to_jobs"):
+                st.session_state.update(next_page="任务列表")
+                st.session_state.pop("bt_result_target", None)
+                st.rerun()
+            if not run_ids or not st.button("选择其他运行", key="bt_choose_other"):
+                return
+            st.session_state.pop("bt_result_target", None)
     if not run_ids:
         st.info("尚无已发布回测。")
         return
-    suggested = st.session_state.pop("suggested_result", None)
-    if suggested in run_ids:
-        st.session_state["bt_result_select"] = suggested
-    run_id = st.selectbox("回测", run_ids, key="bt_result_select")
-    ref = experiments.get_backtest(run_id)
-    payload = read_backtest(ref)
+    run_id = st.selectbox("回测", run_ids, key="bt_result_select",
+                          on_change=lambda: st.session_state.pop("bt_export_payload", None))
+    if st.session_state.get("selected_job_id") and st.button("返回任务", key="bt_return_to_job"):
+        st.session_state["next_page"] = "任务列表"
+        st.rerun()
+    try:
+        with st.spinner(f"读取回测 {run_id}"):
+            ref = experiments.get_backtest(run_id)
+            payload = read_backtest(ref)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        st.session_state.pop("bt_export_payload", None)
+        st.error(f"回测 {run_id} 读取失败：{error}。可重新选择或刷新。")
+        return
     manifest = payload["manifest"]
     evaluation = payload["evaluation"]
+    definition = manifest.get("definition") or {}
+    protocol = definition.get("protocol") or {}
+    st.caption(f"运行 {run_id} · 区间 {definition.get('start') or '未知'} 至 {definition.get('end') or '未知'} · "
+               f"基准 {protocol.get('benchmark_id') or '未知'}")
     if ref.status == "limited":
         st.warning("回测受限（limited）：资格缺口如实列出，不冒充 complete")
     else:
         st.success("回测完整（complete）")
 
+    tables = payload["tables"]
+    nav = tables["nav"].reindex(columns=["date", "gross_nav", "net_nav"])
+    nav["date"] = pd.to_datetime(nav["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+    end = account_end_date(ref, definition)
+    ending = nav.loc[nav["date"].eq(end)]
+    final = ending.iloc[0] if len(ending) == 1 else {}
+    economics = evaluation.get("economic_status")
+    if economics == "not_evaluated":
+        st.caption("经济效果未评价")
+    elif not economics:
+        st.caption("经济评价状态待证")
+    if end is not None:
+        st.caption(f"应核对的期末净值日期 {end}")
+    if not math.isfinite(pd.to_numeric(final.get("net_nav"), errors="coerce")):
+        values = pd.to_numeric(nav["net_nav"], errors="coerce").astype(float)
+        proven = nav["date"].notna() & ~nav["date"].duplicated(keep=False) & values.map(math.isfinite)
+        if end is not None:
+            proven &= nav["date"].lt(end)
+        recent = nav.loc[proven].sort_values("date").tail(1)
+        if not recent.empty:
+            day, value = recent[["date", "net_nav"]].iloc[0]
+            st.caption(f"最近有据净值 {day} · {float(value):,.2f} 元")
+    for column, (label, value) in zip(st.columns(3), (
+        ("期末毛净值", final.get("gross_nav")),
+        ("期末净值", final.get("net_nav")),
+        ("已记录佣金", _recorded_commission(tables["costs"], tables["trades"])),
+    ), strict=True):
+        number = pd.to_numeric(value, errors="coerce")
+        column.metric(label, f"{number:,.2f} 元" if math.isfinite(number) else "待证")
+
     st.markdown("**研究/经济结论与限制**")
-    st.markdown(f"- execution_status: {evaluation.get('execution_status', '')}")
-    st.markdown(f"- research_status: {evaluation.get('research_status', '')}")
-    st.markdown(f"- economic_status: {evaluation.get('economic_status', '')}")
-    st.markdown(f"- research_conclusion: {evaluation.get('research_conclusion', '')}")
+    for field in ("execution_status", "research_status", "economic_status", "research_conclusion"):
+        if value := evaluation.get(field):
+            st.markdown(f"- {field}: {value}")
     for reason in evaluation.get("reasons", []):
         st.markdown(f"- {reason}")
     for limitation in manifest.get("limitations", []):
         st.markdown(f"- 限制：{limitation}")
     for limitation in evaluation.get("limitations", []):
         st.markdown(f"- 限制：{limitation}")
-    metrics = evaluation.get("metrics", {})
-    st.json({"metrics": metrics, "statistics": evaluation.get("statistics", {}),
-             **({"exposure": evaluation.get("exposure", "not_available")} if "exposures" not in metrics else {}),
-             "capacity": evaluation.get("capacity", "not_available")})
+    with st.expander("完整评价与统计"):
+        st.json(evaluation)
 
-    tables = payload["tables"]
     sections = (
         ("nav", "净值（毛/净/基准）"),
         ("costs", "成本"),
@@ -393,31 +536,57 @@ def _render_results(experiments: ExperimentStore) -> None:
         ("targets", "目标权重"),
         ("exclusions", "排除与缺口"),
     )
-    for name, title in sections:
-        st.markdown(f"**{title}**")
-        frame = tables[name]
-        if len(frame):
-            st.dataframe(frame, hide_index=True, key=f"bt_table::{name}")
-        else:
-            st.markdown("- （空表）")
-    st.markdown("**定义与来源**")
-    st.json(
-        {
-            "definition": manifest.get("definition", {}),
-            "sources": manifest.get("sources", {}),
-            "engine": manifest.get("engine", {}),
-        }
-    )
     other_id = st.selectbox("对比回测", ["（不对比）"] + [item for item in run_ids if item != run_id],
                             key="bt_compare")
     if other_id != "（不对比）":
-        st.json(compare_backtests(ref, experiments.get_backtest(other_id)))
-    if st.button("导出 ZIP（只读已发布产物）", key="bt_export_zip"):
+        try:
+            comparison = compare_backtests(ref, experiments.get_backtest(other_id))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            st.warning(f"运行 {run_id} 与 {other_id} 的比较待证：{error}")
+        else:
+            st.markdown(f"**比较运行** {run_id} ／ {other_id}")
+            common = comparison["common_interval"]
+            intervals = common["nav_dates"]
+            sample = comparison.get("common_sample") or {}
+            st.caption(f"共同区间 {common['start'] or '待证'} 至 {common['end'] or '待证'} · "
+                       f"净值日期 {intervals if intervals is not None else '待证'} · "
+                       f"证券信号日样本 {sample.get('security_signal_dates', '待证')}")
+            st.caption("可并列比较" if comparison["mixed_ranking_allowed"] else "可比性受限")
+            def shown(value):
+                return f"{value:,.2f}" if value is not None else "待证"
+
+            st.dataframe(pd.DataFrame([
+                {"运行": side["run_id"], "共同期末毛净值（元）": shown(side["common_end_gross_nav"]),
+                 "共同期末净值（元）": shown(side["common_end_net_nav"]),
+                 "账户期末净值（元）": shown(side["ending_net_nav"]),
+                 "口径期间": f"{side['window']['start'] or '待证'} 至 {side['window']['end'] or '待证'}",
+                 "证券信号日样本": (side.get("actual_sample") or {}).get("security_signal_dates", "待证"),
+                 "实际费用（元）": shown(side["costs"]["actual_total"]),
+                 "基准": side["benchmark"].get("run_id") or side["benchmark"].get("benchmark_id") or "待证"}
+                for side in (comparison["left"], comparison["right"])
+            ]), hide_index=True, key="bt_comparison_summary")
+            st.caption(f"共同期末净值差（右侧减左侧，元）{shown(comparison['common_end_net_nav_difference'])}")
+            for difference in comparison["differences"]:
+                st.caption(difference)
+            with st.expander("比较依据与完整口径"):
+                st.json(comparison)
+    for name, title in sections:
+        with st.expander(title, expanded=name == "nav"):
+            frame = tables[name]
+            if len(frame):
+                st.dataframe(frame, hide_index=True, key=f"bt_table::{name}")
+            else:
+                st.caption("暂无已发布记录。")
+    with st.expander("定义与来源"):
+        st.json({"definition": definition, "sources": manifest.get("sources", {}),
+                 "engine": manifest.get("engine", {})})
+    if st.button("生成回测 ZIP", key="bt_export_zip"):
+        st.session_state.pop("bt_export_payload", None)
         try:
             zip_path = export_backtest(ref, Path(tempfile.mkdtemp(prefix="hetu-bt-export-")))
             payload_bytes = zip_path.read_bytes()
         except Exception as error:  # noqa: BLE001
-            st.error(f"导出失败：{type(error).__name__}: {error}")
+            st.error(f"回测 {run_id} 导出失败：{type(error).__name__}: {error}")
         else:
             st.session_state["bt_export_payload"] = (run_id, payload_bytes, zip_path.name)
             st.success(f"已生成 {zip_path.name}")
@@ -479,6 +648,8 @@ def _render_copy(store, experiments, definitions) -> None:
     selected = st.selectbox("来源定义", choices, format_func=lambda key: f"{choices[key]} · {key}",
                             key="bt_copy_source")
     original = experiments.read_definition(selected)
+    drafts = st.session_state.setdefault("bt_copy_drafts", {})
+    draft = drafts.get(selected, {})
     changed = {}
     for field in _EDITABLE_FIELDS:
         parts = field.split(".")
@@ -487,8 +658,9 @@ def _render_copy(store, experiments, definitions) -> None:
         else:
             value = original.protocol["costs"].get(parts[-1])
         if value is not None:
-            changed[field] = st.number_input(field, value=value, min_value=type(value)(0),
+            changed[field] = st.number_input(field, value=draft.get(field, value), min_value=type(value)(0),
                                              key=f"bt_copy::{selected}::{field}")
+    drafts[selected] = changed
     try:
         candidate, differences = copy_backtest_definition(experiments, selected, changed)
     except ValueError as error:

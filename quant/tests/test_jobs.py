@@ -363,3 +363,16 @@ def test_worker_cli_exit_and_recovery(tmp_path, ranking_definition):
     assert record.state == "interrupted"
     again = run_cli()
     assert again.returncode == 0, again.stderr
+
+
+def test_job_record_reads_stored_times(tmp_path, ranking_definition):
+    store = ExperimentStore(tmp_path)
+    service = JobService(store)
+    job = service.submit(store.save_definition("ranking", ranking_definition), "timestamp-test")
+    created = "2024-07-01T15:00:00+08:00"
+    updated = "2024-07-01T15:05:00+08:00"
+    with store._connect() as conn:
+        conn.execute("UPDATE jobs SET created_at=?, updated_at=? WHERE job_id=?", (created, updated, job.job_id))
+
+    for record in (service.get(job.job_id), service.list()[0]):
+        assert (record.created_at, record.updated_at) == (created, updated)

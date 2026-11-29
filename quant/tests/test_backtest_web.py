@@ -245,6 +245,7 @@ def test_backtest_page_lifecycle_and_free_boundary(tmp_path, monkeypatch) -> Non
 
     refreshed = AppTest.from_file(str(APP_PATH)).run()
     refreshed.sidebar.radio[0].set_value("回测").run()
+    refreshed.radio(key="bt_view").set_value("查看已发布结果").run()
     assert not refreshed.exception
     assert len(_jobs(root)) == 3, "刷新不得产生新任务"
     assert len(ExperimentStore(root).list_backtests()) == 1, "刷新不得重跑已发布回测"
@@ -604,6 +605,7 @@ def test_existing_results_remain_readable(tmp_path, monkeypatch):
     app = AppTest.from_file(str(APP_PATH)).run()
     app.sidebar.radio[0].set_value("回测").run()
     assert any("尚无已发布快照" in item.value for item in app.warning)
+    app.radio(key="bt_view").set_value("查看已发布结果").run()
     assert app.selectbox(key="bt_result_select").value == ref.run_id
     app.button(key="bt_export_zip").click().run()
     assert app.session_state["bt_export_payload"][0] == ref.run_id
@@ -737,6 +739,7 @@ def test_comparison_page_shows_published_sample_cost_nav_and_trial_evidence(tmp_
     monkeypatch.setenv("HETU_QUANT_ROOT", str(tmp_path))
     app = AppTest.from_file(str(APP_PATH)).run()
     app.sidebar.radio[0].set_value("回测").run()
+    app.radio(key="bt_view").set_value("查看已发布结果").run()
     app.selectbox(key="bt_result_select").set_value(a.run_id).run()
     app.selectbox(key="bt_compare").set_value(b.run_id).run()
     assert not app.exception
@@ -786,3 +789,189 @@ def test_copy_definition_preserves_protocol_and_budget(tmp_path):
     assert experiments.list_definitions("backtest")[0]["definition_id"] == key
     with pytest.raises(ValueError, match="unsupported"):
         copy_backtest_definition(experiments, key, {"protocol.trial_budget.max_runs": 80})
+
+
+def test_backtest_views_restore_draft_and_target_run(tmp_path, monkeypatch):
+    root, snapshot, case = _seed_root(tmp_path)
+    experiments = ExperimentStore(root)
+    from hetu_quant.ui.backtest_page import _build_definition
+
+    original = _build_definition(dict(
+        stage="mechanism", snapshot_id=snapshot.snapshot_id, strategy_id="universe_vw",
+        as_of=datetime(2024, 7, 1, tzinfo=CN), start=date(2024, 1, 1), end=date(2024, 6, 28),
+        initial_cash=50000, benchmark_id="universe_vw", commission_rate=.0003,
+        min_commission_cny=5, slippage_rate=.0005,
+    ))
+    original_id = experiments.save_definition("backtest", original)
+    experiments.save_definition("backtest", _definition(case, snapshot.snapshot_id))
+    checked = []
+
+    def check(definition, *args):
+        checked.append(definition)
+        raise ValueError("定向验收仅记录当前定义")
+
+    monkeypatch.setattr("hetu_quant.ui.backtest_page._preview_qualification", check)
+    ref = _publish_fake_backtest(root)
+    run = root / "backtests" / ref.run_id
+    manifest_path = run / "backtest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["definition"].update(start="2024-01-02", end="2024-01-03")
+    manifest_path.write_text(json.dumps(manifest))
+    pd.DataFrame({"date": ["2024-01-03"], "gross_nav": [51000], "net_nav": [50985]}).to_parquet(run / "nav.parquet")
+    pd.DataFrame({"cost_type": ["commission"], "amount": [15]}).to_parquet(run / "costs.parquet")
+    monkeypatch.setenv("HETU_QUANT_ROOT", str(root))
+    page = AppTest.from_file(str(APP_PATH)).run()
+    page.sidebar.radio(key="page_nav").set_value("回测").run()
+    assert page.radio(key="bt_view").value == "配置回测"
+    assert page.button(key="bt_submit_job").disabled
+    page.radio(key="bt_stage").set_value("mechanism").run()
+    page.number_input(key="bt_capital").set_value(54321).run()
+    page.selectbox(key="bt_copy_source").set_value(original_id).run()
+    fee_key = f"bt_copy::{original_id}::protocol.costs.commission_rate"
+    page.number_input(key=fee_key).set_value(.0017).run()
+    page.radio(key="bt_view").set_value("查看已发布结果").run()
+    assert page.selectbox(key="bt_result_select").value == ref.run_id
+    assert {item.label: item.value for item in page.metric} == {
+        "期末毛净值": "51,000.00 元", "期末净值": "50,985.00 元", "已记录佣金": "15.00 元",
+    }
+    assert any(item.value == "经济效果未评价" for item in page.caption)
+    page.radio(key="bt_view").set_value("配置回测").run()
+    assert page.radio(key="bt_stage").value == "mechanism"
+    assert page.number_input(key="bt_capital").value == 54321
+    assert page.selectbox(key="bt_copy_source").value == original_id
+    assert page.number_input(key=fee_key).value == .0017
+    assert "0.0017" in page.json[0].value
+    page.button(key="bt_copy_qualification").click().run()
+    assert checked[-1].protocol["costs"]["commission_rate"] == .0017
+    assert experiments.read_definition(original_id).protocol["costs"]["commission_rate"] == .0003
+    page.session_state["suggested_result"] = "unavailable-run"
+    page.run()
+    assert page.radio(key="bt_view").value == "查看已发布结果"
+    assert any("unavailable-run" in item.value for item in page.warning)
+    assert _jobs(root) == []
+
+
+def test_single_backtest_summary_distinguishes_missing_end_and_proven_zero(tmp_path, monkeypatch):
+    ref = _publish_fake_backtest(tmp_path, "bt-fixture-alpha")
+    run = tmp_path / "backtests" / ref.run_id
+    manifest_path = run / "backtest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["definition"].update(start="2024-01-02", end="2024-01-03", protocol={"benchmark_id": "universe_vw"})
+    manifest_path.write_text(json.dumps(manifest))
+    nav = pd.DataFrame({
+        "date": ["2024-01-02", "2024-01-03"], "gross_nav": [50000, 51000], "net_nav": [50000, 50985],
+    })
+    nav.iloc[:1].to_parquet(run / "nav.parquet")
+    pd.DataFrame({"cost_type": ["transfer_fee"], "amount": [1]}).to_parquet(run / "costs.parquet")
+    monkeypatch.setenv("HETU_QUANT_ROOT", str(tmp_path))
+    page = AppTest.from_file(str(APP_PATH)).run()
+    page.sidebar.radio(key="page_nav").set_value("回测").run()
+    page.radio(key="bt_view").set_value("查看已发布结果").run()
+
+    def metrics():
+        assert not page.exception
+        return {item.label: item.value for item in page.metric}
+
+    missing = metrics()
+    assert missing == {"期末毛净值": "待证", "期末净值": "待证", "已记录佣金": "待证"}
+    recent = next(item.value for item in page.caption if item.value.startswith("最近有据净值"))
+    assert "2024-01-02" in recent and "50,000.00" in recent
+    print("缺期末和佣金证据", missing, recent)
+
+    nav.to_parquet(run / "nav.parquet")
+    pd.DataFrame({"trade_id": ["trade-1"], "qty": [100], "commission": [0]}).to_parquet(run / "trades.parquet")
+    page.run()
+    complete = metrics()
+    assert complete == {"期末毛净值": "51,000.00 元", "期末净值": "50,985.00 元", "已记录佣金": "0.00 元"}
+    print("恢复期末且成交佣金为零", complete)
+
+    pd.DataFrame({"trade_id": ["trade-1", "trade-2"], "qty": [100, 100],
+                  "commission": [0, None]}).to_parquet(run / "trades.parquet")
+    page.run()
+    assert metrics()["已记录佣金"] == "待证"
+
+    pd.DataFrame({"cost_type": ["commission"], "amount": [15]}).to_parquet(run / "costs.parquet")
+    page.run()
+    assert metrics()["已记录佣金"] == "15.00 元"
+    print("原费用明细佣金", metrics()["已记录佣金"])
+
+    # 日历为该运行实际使用的冻结输入。请求日是休市日时按实际最后交易日核对。
+    manifest["definition"]["end"] = "2024-01-06"
+    manifest_path.write_text(json.dumps(manifest))
+    schedule = run / "bundle" / "tables"
+    schedule.mkdir(parents=True)
+    pd.DataFrame({
+        "date": ["2024-01-02", "2024-01-05", "2024-01-06"],
+        "is_trading_day": [True, True, False],
+    }).to_parquet(schedule / "calendar.parquet")
+    friday_nav = nav.assign(date=["2024-01-02", "2024-01-05"])
+    friday_nav.to_parquet(run / "nav.parquet")
+    page.run()
+    closed_day = metrics()
+    print("周六休市且周五净值齐全", closed_day)
+    assert closed_day["期末毛净值"] == "51,000.00 元"
+    assert closed_day["期末净值"] == "50,985.00 元"
+    assert not any(item.value.startswith("最近有据净值") for item in page.caption)
+    assert any(item.value.endswith("期末净值日期 2024-01-05") for item in page.caption)
+
+    friday_nav.iloc[:1].to_parquet(run / "nav.parquet")
+    page.run()
+    missing_friday = metrics()
+    assert missing_friday["期末毛净值"] == missing_friday["期末净值"] == "待证"
+    assert any(item.value.endswith("期末净值日期 2024-01-05") for item in page.caption)
+    recent = next(item.value for item in page.caption if item.value.startswith("最近有据净值"))
+    assert recent == "最近有据净值 2024-01-02 · 50,000.00 元"
+    print("周六休市且周五净值缺失", missing_friday, recent)
+
+
+def test_representative_ui_counts_starts_and_reopens_exact_task(tmp_path, monkeypatch):
+    from hetu_quant.backtest_models import backtest_definition_from_dict, backtest_definition_to_dict
+    from hetu_quant.ui.backtest_page import _build_formal_definition
+
+    monkeypatch.setenv("HETU_QUANT_ROOT", str(tmp_path))
+    monkeypatch.setattr("hetu_quant.data_research.require_representative_inputs", lambda *_: None)
+    release = json.loads((REPO_ROOT / "quant/research/phase2-protocol.json").read_text())
+    definition = backtest_definition_to_dict(_build_formal_definition(release, "development_validation", "dev_main"))
+    definition["protocol"].pop("research_execution")
+    submission = "synthetic-rep"
+    definition["protocol"]["representative_execution"] = {"study_id": release["study_id"], "submission_id": submission}
+    scope = tmp_path / "research" / "representative-runs" / submission / "scope.json"
+    scope.parent.mkdir(parents=True)
+    scope.write_text(json.dumps({
+        "definition": definition, "study_id": release["study_id"], "approval_ref": "synthetic approval",
+        "submission_id": submission, "run_count": 1, "benchmark_run_id": "published-benchmark",
+    }))
+    experiments = ExperimentStore(tmp_path)
+    service = JobService(experiments)
+    page = AppTest.from_file(str(APP_PATH)).run()
+    page.sidebar.radio(key="page_nav").set_value("回测").run()
+    next(box for box in page.selectbox if box.label == "代表任务定义").set_value(scope).run()
+    assert page.button(key="bt_representative_submit::configuration")
+    assert any("已用 0 次 · 剩余 1 次" in item.value for item in page.caption)
+    page.button(key="bt_representative_submit::configuration").click().run()
+    original, = service.list()
+    assert experiments.read_definition(original.definition_id) == backtest_definition_from_dict(definition)
+
+    attempt = scope.with_name("attempt.jsonl")
+    attempt.write_text(json.dumps({"status": "failed", "actual_run_count": 0}) + "\n")
+    with experiments._connect() as conn:
+        conn.execute("UPDATE jobs SET state = 'failed' WHERE job_id = ?", (original.job_id,))
+    page.run()
+    assert any("尚有未用额度" in item.value for item in page.caption)
+    page.button(key="bt_representative_job::configuration").click().run()
+    assert page.selectbox(key="job_detail").value == original.job_id
+    page.button(key=f"retry::{original.job_id}").click().run()
+    retried, parent = service.list()
+    assert retried.retry_of_job_id == parent.job_id == original.job_id
+    with attempt.open("a") as stream:
+        stream.write(json.dumps({"status": "started", "actual_run_count": 1}) + "\n")
+        stream.write(json.dumps({"status": "complete", "actual_run_count": 1, "run_id": "published-rep"}) + "\n")
+    with experiments._connect() as conn:
+        conn.execute("UPDATE jobs SET state = 'succeeded' WHERE job_id = ?", (retried.job_id,))
+    page.sidebar.radio(key="page_nav").set_value("回测").run()
+    next(box for box in page.selectbox if box.label == "代表任务定义").set_value(scope).run()
+    assert any("批准 1 次 · 已用 1 次 · 剩余 0 次" in item.value for item in page.caption)
+    assert not any(button.key == "bt_representative_submit::configuration" for button in page.button)
+    page.button(key="bt_representative_job::configuration").click().run()
+    assert page.selectbox(key="job_detail").value == retried.job_id
+    assert len(service.list()) == 2

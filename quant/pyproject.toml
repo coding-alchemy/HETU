@@ -38,4 +38,5 @@ line-length = 120
 select = ["E", "F", "I", "UP", "B"]
 
 [tool.setuptools.package-data]
+"hetu_quant.ui" = ["factor_workbench.css"]
 "hetu_quant.factors" = ["cards/*.md", "examples/*.json"]

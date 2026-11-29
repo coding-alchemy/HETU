@@ -111,6 +111,7 @@ def test_data_update_queue_cancel_reopen_and_offline_read(tmp_path, monkeypatch)
     thread = threading.Thread(target=worker.run_job, args=(job.job_id, service.store, ds))
     thread.start()
     assert entered.wait(5)
+    reopened.selectbox(key="job_detail").set_value(job.job_id).run()
     reopened.button(key=f"cancel::{job.job_id}").click().run()
     assert service.get(job.job_id).state == "cancel_requested"
     release.set()

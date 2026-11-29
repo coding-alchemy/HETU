@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+
 from hetu_quant import backtest_reporting
 from hetu_quant.strategy_catalog import import_strategy_evidence, list_strategy_assets, read_strategy_asset
 
@@ -320,6 +321,8 @@ def test_selected_release_header_uses_original_evaluation_and_failed_trials(tmp_
                "economic_status": "not_evaluated", "detail": "archive fixture failure"}
     ledger.write_text(json.dumps(failure) + "\n")
     failed_release = backtest_reporting.publish_research_handoff(root, "phase2-lowvol", "failed")
+    truncated_release = failed_release.with_name("truncated.zip")
+    truncated_release.write_bytes(original_release.read_bytes()[:12])
 
     later_run = root / "backtests/later"
     later_run.mkdir()
@@ -341,9 +344,16 @@ def test_selected_release_header_uses_original_evaluation_and_failed_trials(tmp_
 
     def header_status():
         assert not app.exception
-        return json.loads(app.json[0].value)["statuses"]
+        statuses = json.loads(app.json[0].value)["statuses"]
+        headline = next(item.value for item in app.markdown if item.value.startswith("**主结论**"))
+        assert statuses["economic_status"] in headline
+        if statuses.get("trial_id"):
+            assert statuses["trial_id"] in headline
+        return statuses
 
     assert header_status()["economic_status"] == "met"
+    next(box for box in app.selectbox if box.label == "研究发布物").set_value(truncated_release).run()
+    assert not app.exception and any("truncated.zip" in item.value for item in app.error)
     next(box for box in app.selectbox if box.label == "研究发布物").set_value(original_release).run()
     assert header_status().items() >= evaluation.items()
     assert header_status()["trial_id"] == "final_main"
@@ -395,6 +405,7 @@ def test_selected_release_separates_final_main_diagnostics_and_latest_failure(tm
     header = json.loads(app.json[0].value)
     assert header["statuses"].items() >= main_evaluation.items()
     assert header["statuses"]["trial_id"] == "final_main"
+    assert any("主试验 final_main" in item.value and "经济状态 met" in item.value for item in app.markdown)
     assert {entry["trial_id"] for entry in header["diagnostics"]} == {"final_double_costs", "final_capacity"}
     assert all(entry.items() >= diagnostic.items() for entry in header["diagnostics"])
     assert header["latest_failure"]["trial_id"] == "dev_neighbor_42"
@@ -416,10 +427,11 @@ def test_selected_release_separates_final_main_diagnostics_and_latest_failure(tm
 @pytest.mark.parametrize("variant", ["complete", "missing_row", "nan", "missing_exposure", "missing_months"])
 def test_published_pressure_and_market_use_separate_accounts(tmp_path, monkeypatch, variant):
     import numpy as np
+    from streamlit.testing.v1 import AppTest
+
     from hetu_quant import backtest
     from hetu_quant.backtest_evaluation import evaluate_backtest
     from hetu_quant.backtest_models import BacktestRef, backtest_definition_from_dict
-    from streamlit.testing.v1 import AppTest
 
     start, end = (_phase2_cli_definition("final_main")[key] for key in ("start", "end"))
     sessions = [day.date().isoformat() for day in pd.bdate_range(start, end)]
@@ -573,10 +585,11 @@ def test_published_pressure_and_market_use_separate_accounts(tmp_path, monkeypat
 def test_published_evaluation_uses_expected_boundary_for_every_metric(
     tmp_path, monkeypatch, restore, through, calendar_status, stale_mark,
 ):
+    from streamlit.testing.v1 import AppTest
+
     from hetu_quant.backtest import TABLE_COLUMNS, _write_publish
     from hetu_quant.backtest_evaluation import evaluate_backtest
     from hetu_quant.backtest_models import BacktestRef
-    from streamlit.testing.v1 import AppTest
 
     strategy, trial, run_id, study = "boundary-candidate", "slice-trial", "slice-run", "boundary-study"
     asset = tmp_path / "asset.json"
@@ -719,3 +732,21 @@ def test_study_release_preserves_attachment_permission(tmp_path):
     mixed = next(item for item in manifest["attachments"]
                  if item["strategy_id"] == "shareable" and item["scope"] == "notes.md")
     assert mixed["restriction"] == "仅限本地查阅，禁止导出附件"
+
+
+def test_catalog_evidence_without_adapter(tmp_path):
+    from streamlit.testing.v1 import AppTest
+
+    test_strategy_import_preserves_trials_without_execution(tmp_path)
+    store = tmp_path / "store"
+    page = AppTest.from_string(
+        "from pathlib import Path\nfrom hetu_quant.ui.strategy_page import render_strategy_page\n"
+        f"render_strategy_page(Path({str(store)!r}), None)"
+    ).run()
+    page.selectbox(key="strategy_asset").set_value("synthetic_case").run()
+    assert any(element.value == "Synthetic" for element in page.subheader)
+    assert any("证据可读，尚无执行适配" in element.value for element in page.info)
+    assert not any(button.key == "strategy_configure" for button in page.button)
+    page.selectbox(key="strategy_attachment").set_value("strategy.py").run()
+    assert not page.exception
+    assert not (tmp_path / "unexpected.txt").exists()
