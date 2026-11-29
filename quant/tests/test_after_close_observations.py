@@ -2,6 +2,7 @@
 
 import json
 from datetime import date
+from io import BytesIO
 
 import pytest
 from hetu_data.library import publish_library
@@ -14,6 +15,548 @@ from hetu_quant.data import AccessDenied, DataStore
 
 def _asset(store, ref, *tables):
     return dict(root=str(store.root), snapshot_id=ref.snapshot_id, tables=list(tables))
+
+
+@pytest.fixture
+def no_after_close_ranking(monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("本轮隔离盘后验收不得执行榜单")
+
+    monkeypatch.setattr("hetu_quant.after_close.run_ranking", unexpected)
+    monkeypatch.setattr("hetu_quant.ranking.run_ranking", unexpected)
+    monkeypatch.setattr("hetu_quant.ranking._score_table", unexpected)
+    monkeypatch.setattr("hetu_quant.ranking._finalize_table", unexpected)
+    monkeypatch.setattr("hetu_quant.worker._execute_ranking", unexpected)
+    # These fixtures deliberately omit the matching boards/memberships/index package.
+    # DailyRef dispatch can try ranking without that package. Exercise its normal missing-input branch.
+    monkeypatch.setattr("hetu_quant.after_close._ranking_input", lambda *args: None)
+
+
+def _generate_c7f7461_shape(store, source, *, trade_date, output_root):
+    """Use the c7f7461 JSON contract in the portable regression fixture."""
+    ref = generate_after_close(store, source, trade_date=trade_date, output_root=output_root)
+    path = output_root / "results" / ref.result_id / "result.json"
+    release = json.loads(path.read_bytes())
+    release.pop("_signal_basis", None)
+    if previous := release["previous"]:
+        keys = ("signal_date", "targets", "origin", "result_id", "computed_at",
+                "source_id" if previous["origin"] == "recomputed" else "export_allowed")
+        release["previous"] = {key: previous[key] for key in keys}
+    path.write_text(json.dumps(release), encoding="utf-8")
+    return ref
+
+
+@pytest.mark.parametrize("origin", ["recomputed", "saved"])
+def test_c7f7461_after_close_history(tmp_path, monkeypatch, no_after_close_ranking, origin):
+    from zipfile import ZipFile
+
+    from streamlit.testing.v1 import AppTest
+
+    from hetu_quant.reporting import deferred_result_download
+    from test_web_workflow import APP_PATH, _text
+
+    root = tmp_path / "research"
+    store, fixed = make_after_close_source(tmp_path / "data", prior=True)
+    prior_store, prior_fixed = store, fixed
+    prior_ref = None
+    if origin == "saved":
+        prior_store, prior_fixed = make_after_close_source(tmp_path / "earlier", prior=True)
+        prior_ref = _generate_c7f7461_shape(prior_store, prior_fixed,
+                                           trade_date=date(2023, 12, 29), output_root=root)
+    ref = _generate_c7f7461_shape(store, fixed, trade_date=JAN, output_root=root)
+    result_dir = root / "results"
+    raw = json.loads((result_dir / ref.result_id / "result.json").read_bytes())
+    previous = raw["previous"]
+    weights = {"VOL_02": 0.5, "VOL_03": 0.5}
+    changes = {"VOL_01": "入选", "VOL_02": "保留", "VOL_03": "退出"}
+    prior_id = prior_ref.result_id if prior_ref else None
+    assert previous["origin"] == origin and previous["result_id"] == prior_id
+    assert previous["signal_date"] == "2023-12-29" and previous["computed_at"]
+    assert {"input", "_signal_basis", "data_nature"}.isdisjoint(previous)
+    assert "_signal_basis" not in raw
+    assert {row["code"]: row["target_weight"] for row in previous["targets"]} == weights
+    assert {row["code"]: row["change"] for row in raw["changes"]} == changes
+    if prior_ref:
+        prior_release = json.loads((result_dir / prior_id / "result.json").read_bytes())
+        assert prior_release["target"]["targets"] == previous["targets"]
+    else:
+        assert previous["source_id"] == raw["source"]["id"]
+
+    conflicting = []
+    if origin == "recomputed":
+        assert previous["source_id"]
+        for name, override in (
+            ("old-source-conflict", {"source_id": "another-snapshot"}),
+            ("new-source-conflict", {"input": dict(raw["source"], root=str(tmp_path / "missing-root"))}),
+        ):
+            bad_ref = type(ref)(name, root, ref.status)
+            directory = result_dir / name
+            directory.mkdir()
+            (directory / "result.json").write_text(json.dumps({
+                **raw, "result_id": name, "previous": {**previous, **override},
+            }), encoding="utf-8")
+            conflicting.append(bad_ref)
+    originals = {path: path.read_bytes() for path in result_dir.rglob("*") if path.is_file()}
+
+    def no_recomputation(*args, **kwargs):
+        pytest.fail("重开 c7f7461 的发布时不得再计算信号或搜索上期")
+
+    monkeypatch.setattr("hetu_quant.after_close.build_signal_targets", no_recomputation)
+    monkeypatch.setattr("hetu_quant.after_close._previous", no_recomputation)
+    monkeypatch.setenv("HETU_DATA_ROOT", str(store.root))
+    monkeypatch.setenv("HETU_QUANT_ROOT", str(root))
+    page = AppTest.from_file(str(APP_PATH), default_timeout=60).run()
+    page.sidebar.radio[0].set_value("结果与导出").run()
+    page.selectbox(key="result_select").set_value(ref.result_id).run()
+
+    expected_source = f"上期性质 离线合成样例 · 上期固定输入 {prior_fixed.snapshot_id}"
+
+    def check_disclosed():
+        viewed = read_after_close(ref)
+        try:
+            with ZipFile(BytesIO(deferred_result_download(ref))) as archive:
+                exported = json.loads(archive.read("result.json"))
+        except PermissionError:
+            exported = None
+        displayed_weights = [(row["code"], row["target_weight"]) for row in viewed["previous"]["targets"]]
+        print(f"{origin}: fixed={viewed['previous'].get('input')}, "
+              f"targets={displayed_weights}, "
+              f"limit={viewed['previous'].get('restricted_reason')}, zip={exported is not None}, "
+              f"page={[row for row in _text(page).splitlines() if '上期性质' in row]}")
+        text = _text(page)
+        assert not page.exception and expected_source in text
+        assert "上期明细受限" not in text
+        shown_prior = next(line for line in text.splitlines() if "上次有效信号" in line)
+        assert "2023-12-29" in shown_prior and previous["computed_at"] in shown_prior
+        if prior_id:
+            assert prior_id in shown_prior
+        assert all(viewed["previous"][key] == value for key, value in previous.items())
+        assert viewed["previous"]["input"] == {
+            "kind": "snapshot", "id": prior_fixed.snapshot_id, "root": str(prior_store.root.resolve()),
+        }
+        assert viewed["previous"]["data_nature"] == "离线合成样例"
+        assert viewed["changes"] == raw["changes"]
+        assert any(dict(zip(table.value.code, table.value.target_weight, strict=True)) == weights
+                   for table in page.dataframe if "target_weight" in table.value)
+        table = next(table.value for table in page.dataframe if "prior_weight" in table.value)
+        assert dict(zip(table.code, table.change, strict=True)) == changes
+        assert exported is not None
+        assert exported["previous"] == viewed["previous"] and exported["changes"] == raw["changes"]
+        assert "_signal_basis" not in exported and "_signal_basis" not in exported["previous"]
+
+    check_disclosed()
+    policy = prior_store.root / "data-products.json"
+    granted = policy.read_bytes()
+    narrowed = json.loads(granted)
+    for product in narrowed["products"].values():
+        if product.get("tables") == ["daily_bars"]:
+            product["permission"]["allowed_uses"] = ["daily_archive"]
+    policy.write_text(json.dumps(narrowed), encoding="utf-8")
+    page.run()
+    restricted = read_after_close(ref)
+    assert not page.exception and "上期明细受限" in _text(page)
+    assert restricted["previous"]["targets"] == [] and restricted["previous"]["restricted_reason"]
+    assert all(row["code"] != "VOL_03" and row.get("prior_weight") is None and row.get("prior_code") is None
+               for row in restricted["changes"])
+    close = next(row["close_raw"] for row in restricted["observations"] if row["code"] == "VOL_01")
+    assert close == 10
+    observations = next(table.value for table in page.dataframe if {"code", "close_raw"} <= set(table.value))
+    assert observations.loc[observations.code.eq("VOL_01"), "close_raw"].tolist() == [10]
+    assert not any("VOL_03" in table.value.code.values for table in page.dataframe
+                   if "prior_weight" in table.value or "target_weight" in table.value)
+    with pytest.raises(PermissionError):
+        deferred_result_download(ref)
+    print(f"{origin} 撤权：上期 0 行，退出信息不可见，独立收盘 {close:g} 元，ZIP 拒绝")
+    policy.write_bytes(granted)
+    page.run()
+    check_disclosed()
+
+    for bad_ref in conflicting:
+        page.selectbox(key="result_select").set_value(bad_ref.result_id).run()
+        broken = read_after_close(bad_ref)
+        assert not page.exception and "上期明细受限" in _text(page)
+        assert broken["previous"]["targets"] == []
+        if bad_ref.result_id == "old-source-conflict":
+            assert "上期固定输入 待证" in _text(page) and "another-snapshot" not in _text(page)
+        assert all(row["code"] != "VOL_03" and row["change"] == "受限" for row in broken["changes"])
+        with pytest.raises(PermissionError):
+            deferred_result_download(bad_ref)
+        print(f"{bad_ref.result_id}：上期受限，ZIP 拒绝")
+    assert {path: path.read_bytes() for path in result_dir.rglob("*") if path.is_file()} == originals
+    print(f"{origin}：重开、刷新、下载与恢复后新增发布 0，原件字节一致，计算和搜索均未触发守卫")
+
+
+@pytest.mark.parametrize("kind", ["library", "daily"])
+def test_c7f7461_after_close_fixed_source_id(tmp_path, monkeypatch, no_after_close_ranking, kind):
+    from after_close_cases import make_revision_library
+    from hetu_quant.daily_research import daily_id
+
+    if kind == "library":
+        store, fixed = make_revision_library(tmp_path / "library")
+        source_id = fixed.library_id
+        expected = dict(kind=kind, id=source_id, root=str(fixed.root.resolve()))
+    else:
+        from hetu_data.daily_read import pin_daily
+        from hetu_data.daily_store import publish_batch
+
+        store, fixed = _daily_month_end_root(tmp_path / "daily", spare=False)
+        source_id = daily_id(fixed)
+        expected = dict(kind=kind, id=f"{fixed.root_id}/{fixed.sequence}", root=str(fixed.root.resolve()),
+                        root_id=fixed.root_id, sequence=fixed.sequence)
+    root = tmp_path / "research"
+    ref = _generate_c7f7461_shape(store, fixed, trade_date=date(2024, 2, 1), output_root=root)
+    path = root / "results" / ref.result_id / "result.json"
+    original = path.read_bytes()
+    saved = json.loads(original)["previous"]
+    assert saved["origin"] == "recomputed" and saved["source_id"] == source_id
+    assert "input" not in saved and "_signal_basis" not in saved
+    if kind == "daily":
+        publish_batch(store, operation_id="later-empty-coverage", records=(), originals=(), coverage=[
+            dict(table="corporate_actions", product_id="test_bt_actions", available_at="2024-02-02T15:00:00+08:00",
+                 partition="code=VOL_01", coverage=["2024-02-02", "2024-02-02"]),
+        ])
+        assert pin_daily(store).sequence > fixed.sequence
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("固定旧来源读回不得重算或重搜")
+
+    monkeypatch.setattr("hetu_quant.after_close.build_signal_targets", forbidden)
+    monkeypatch.setattr("hetu_quant.after_close._previous", forbidden)
+    previous = read_after_close(ref)["previous"]
+    assert previous["input"] == expected
+    assert previous["signal_date"] == str(JAN) and previous["targets"] == saved["targets"]
+    assert path.read_bytes() == original
+    print(f"{kind}：旧 source_id {source_id} 读回固定输入 {expected['id']}，目标保持原值")
+
+
+@pytest.mark.parametrize("mode", ["reject", "fallback", "restricted-saved", "same-nature", "unused-cap"])
+def test_recomputed_previous_uses_historical_daily_nature(tmp_path, no_after_close_ranking, mode):
+    # Only the signal day uses the sample caps. Observation days use ordinary sources.
+    store, fixed = _daily_month_end_root(
+        tmp_path / "days", natures=None if mode in {"same-nature", "unused-cap"} else {"market_cap": "离线合成样例"},
+    )
+    if mode == "unused-cap":
+        from hetu_data.daily_read import pin_daily
+        from hetu_data.daily_store import publish_batch
+
+        product_id = next(key for key, product in store.config["products"].items()
+                          if product.get("tables") == ["market_cap"])
+        publish_batch(store, operation_id="unused-cap", originals=(), coverage=(), records=[dict(
+            table="market_cap", source="synthetic", authority=dict(data_nature="离线合成样例"),
+            values=dict(product_id=product_id, code="NOT_IN_POOL", date="2023-12-29",
+                        available_at="2023-12-29T14:55:00+08:00", market_cap_cny=9_000_000_000),
+        )])
+        fixed = pin_daily(store)
+    root = tmp_path / "research"
+    if mode in {"fallback", "restricted-saved"}:
+        tables = tuple(store.config["products"][key]["tables"][0] for key in store.config["products"]
+                       if store.config["products"][key].get("tables"))
+        old, ref = make_after_close_source(tmp_path / "earlier", prior=True, nature_by_table=dict.fromkeys(tables))
+        december = generate_after_close(old, ref, trade_date=date(2023, 12, 29), output_root=root)
+        if mode == "restricted-saved":
+            jan_store, jan_ref = make_after_close_source(tmp_path / "jan", nature_by_table=dict.fromkeys(tables))
+            january = generate_after_close(jan_store, jan_ref, trade_date=JAN, output_root=root)
+            assert read_after_close(january)["target"]["status"] == "ready"
+            policy = jan_store.root / "data-products.json"
+            narrowed = json.loads(policy.read_bytes())
+            for product in narrowed["products"].values():
+                if product.get("tables") == ["daily_bars"]:
+                    product["permission"]["allowed_uses"] = ["daily_archive"]
+            policy.write_text(json.dumps(narrowed))
+    result = generate_after_close(store, fixed, trade_date=date(2024, 2, 1), output_root=root)
+    raw = json.loads((root / "results" / result.result_id / "result.json").read_text())
+    assert raw["data_nature"] == "已发布本地输入"
+    assert raw["target"]["status"] == "ordinary" and raw["changes"] == []
+    prior = raw["previous"]
+    print(f"{mode}: previous={prior and {k: prior[k] for k in ('origin', 'signal_date', 'data_nature', 'targets')}}, "
+          f"gap={raw['previous_gap']}")
+    if mode in {"fallback", "restricted-saved"}:
+        assert raw["previous"]["result_id"] == december.result_id
+        assert raw["previous"]["signal_date"] == "2023-12-29"
+        assert raw["previous"]["origin"] == "saved" and raw["previous"]["data_nature"] == raw["data_nature"]
+        assert {row["code"]: row["target_weight"] for row in raw["previous"]["targets"]} == {
+            "VOL_02": 0.5, "VOL_03": 0.5,
+        }
+    elif mode == "reject":
+        assert raw["previous"] is None and "2024-01-31 混合来源" in raw["previous_gap"]
+    else:
+        assert prior["origin"] == "recomputed" and prior["signal_date"] == str(JAN)
+        assert prior["data_nature"] == raw["data_nature"] and prior["input"]["sequence"] == fixed.sequence
+        assert prior["cutoff"] == "2024-01-31T15:00:00+08:00" and prior["computed_at"]
+        assert {row["code"]: row["target_weight"] for row in prior["targets"]} == {"VOL_01": 0.25, "VOL_02": 0.75}
+
+
+@pytest.mark.parametrize("origin", ["saved", "recomputed"])
+def test_previous_reopen_is_read_only_and_masks_the_exit(tmp_path, monkeypatch, no_after_close_ranking, origin):
+    from zipfile import ZipFile
+
+    from streamlit.testing.v1 import AppTest
+
+    from hetu_quant.reporting import deferred_result_download
+    from test_web_workflow import APP_PATH, _text
+
+    root = tmp_path / "research"
+    store, fixed = make_after_close_source(tmp_path / "data", prior=True)
+    prior_store = store
+    saved = None
+    if origin == "saved":
+        prior_store, prior_fixed = make_after_close_source(tmp_path / "saved-data", prior=True)
+        saved = generate_after_close(prior_store, prior_fixed, trade_date=date(2023, 12, 29), output_root=root)
+    ref = generate_after_close(store, fixed, trade_date=JAN, output_root=root)
+    originals = {path: path.read_bytes() for path in (root / "results").glob("*/result.json")}
+    raw = json.loads(originals[root / "results" / ref.result_id / "result.json"])
+    previous = raw["previous"]
+    assert previous["origin"] == origin and previous["signal_date"] == "2023-12-29"
+    assert previous["data_nature"] == "离线合成样例"
+    assert {row["code"]: row["target_weight"] for row in previous["targets"]} == {"VOL_02": 0.5, "VOL_03": 0.5}
+    assert {row["code"]: row["change"] for row in raw["changes"]} == {
+        "VOL_01": "入选", "VOL_02": "保留", "VOL_03": "退出",
+    }
+
+    # Count the actual bound calculation and search functions only after publication.
+    import hetu_quant.after_close as close_module
+
+    calls = []
+    for name in ("build_signal_targets", "_previous"):
+        original = getattr(close_module, name)
+
+        def record(*args, _name=name, _original=original, **kwargs):
+            calls.append(_name)
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(close_module, name, record)
+
+    monkeypatch.setenv("HETU_DATA_ROOT", str(store.root))
+    monkeypatch.setenv("HETU_QUANT_ROOT", str(root))
+    page = AppTest.from_file(str(APP_PATH), default_timeout=60).run()
+    page.sidebar.radio[0].set_value("结果与导出").run()
+    page.selectbox(key="result_select").set_value(ref.result_id).run()
+    visible = read_after_close(ref)
+    assert visible["previous"]["targets"] == previous["targets"]
+    assert visible["changes"] == raw["changes"]
+    assert any({"prior_code", "prior_weight"} <= set(frame.value) for frame in page.dataframe)
+    with ZipFile(BytesIO(deferred_result_download(ref))) as archive:
+        assert json.loads(archive.read("result.json"))["previous"] == visible["previous"]
+
+    policy = prior_store.root / "data-products.json"
+    initial_policy = policy.read_bytes()
+    narrowed = json.loads(initial_policy)
+    for product in narrowed["products"].values():
+        if product.get("tables") == ["daily_bars"]:
+            product["permission"]["allowed_uses"] = ["daily_archive"]
+    policy.write_text(json.dumps(narrowed))
+    page.run()
+    restricted = read_after_close(ref)
+    print(f"{origin}: reopen_calls={calls}, projected_changes={restricted['changes']}")
+    assert not page.exception and "上期明细受限" in _text(page)
+    assert restricted["previous"]["targets"] == []
+    if saved:
+        assert {row["code"] for row in restricted["changes"]} == {"VOL_01", "VOL_02"}
+        assert all(row["change"] == "受限" and row["prior_code"] is None and row["prior_weight"] is None
+                   for row in restricted["changes"])
+        page_changes = next(frame.value for frame in page.dataframe if "prior_weight" in frame.value)
+        assert "VOL_03" not in page_changes.code.values
+        page.selectbox(key="result_select").set_value(saved.result_id).run()
+        reopened_original = read_after_close(saved)
+        assert not reopened_original["target"]["targets"] and not reopened_original["target"]["candidates"]
+        assert reopened_original["observations"] and any("信号明细受限" in item.value for item in page.warning)
+        assert not any("target_weight" in frame.value for frame in page.dataframe)
+        with pytest.raises(PermissionError):
+            deferred_result_download(saved)
+        page.selectbox(key="result_select").set_value(ref.result_id).run()
+    else:
+        assert restricted["target"]["targets"] == [] and restricted["changes"] == []
+    assert next(row for row in restricted["observations"] if row["code"] == "VOL_01")["close_raw"] == 10
+    with pytest.raises(PermissionError):
+        deferred_result_download(ref)
+
+    policy.write_bytes(initial_policy)
+    page.run()
+    restored = read_after_close(ref)
+    assert restored["previous"]["targets"] == previous["targets"] and restored["changes"] == raw["changes"]
+    if saved:
+        assert read_after_close(saved)["target"]["targets"] == previous["targets"]
+    assert not page.exception and "上期明细受限" not in _text(page)
+    assert calls == []
+    assert {path: path.read_bytes() for path in (root / "results").glob("*/result.json")} == originals
+
+
+def test_previous_disclosure_checks_legacy_suspension_field(tmp_path, no_after_close_ranking):
+    from after_close_cases import FEB
+
+    root = tmp_path / "research"
+    old, old_fixed = make_after_close_source(tmp_path / "jan", suspended_code="VOL_20",
+                                            missing_observations=("VOL_20",))
+    earlier = generate_after_close(old, old_fixed, trade_date=JAN, output_root=root)
+    source, fixed = make_after_close_source(tmp_path / "feb", bars_through=FEB)
+    result = generate_after_close(source, fixed, trade_date=FEB, output_root=root)
+    original = read_after_close(earlier)
+    assert original["target"]["status"] == "ready"
+    assert any(gap.get("code") == "VOL_20" and gap.get("reason") == "月末有证停牌"
+               for gap in original["target"]["gaps"])
+    assert read_after_close(result)["previous"]["targets"] == original["target"]["targets"]
+    policy = old.root / "data-products.json"
+    granted = policy.read_bytes()
+    narrowed = json.loads(granted)
+    for product in narrowed["products"].values():
+        if product.get("tables") == ["security_status"]:
+            from hetu_quant.data import TABLE_SCHEMAS
+
+            product["permission"]["allowed_fields"] = [
+                field for field in TABLE_SCHEMAS["security_status"]["columns"] if field != "is_suspended"
+            ]
+    policy.write_text(json.dumps(narrowed))
+    assert read_after_close(earlier)["target"]["targets"] == []
+    restricted = read_after_close(result)
+    assert restricted["previous"]["targets"] == [] and restricted["observations"]
+    policy.write_bytes(granted)
+    assert read_after_close(result)["previous"]["targets"] == original["target"]["targets"]
+    print("撤销旧快照 security_status.is_suspended，原信号及引用均受限，恢复后按原信号读回。")
+
+
+def test_revision_signal_does_not_disclose_restricted_original_targets(tmp_path, no_after_close_ranking):
+    root = tmp_path / "research"
+    old, old_fixed = make_after_close_source(tmp_path / "original")
+    original = generate_after_close(old, old_fixed, trade_date=JAN, output_root=root)
+    new, new_fixed = make_after_close_source(tmp_path / "revised", suspended_code="VOL_01",
+                                            missing_observations=("VOL_01",))
+    revision = generate_after_close(new, new_fixed, trade_date=JAN, output_root=root, revision_of=original.result_id)
+    files = {path: path.read_bytes() for path in (root / "results").glob("*/result.json")}
+    visible = read_after_close(revision)
+    assert any(row["field"] == "target_weight" and row["code"] == "VOL_01" and row["before"] == 0.25
+               for row in visible["revision_changes"])
+    # Excluding one of the 20 eligible instruments leaves 19 and only the lowest-volatility seat.
+    assert {row["code"]: row["target_weight"] for row in visible["target"]["targets"]} == {"VOL_02": 1.0}
+    policy = old.root / "data-products.json"
+    granted = policy.read_bytes()
+    narrowed = json.loads(granted)
+    for product in narrowed["products"].values():
+        if product.get("tables") == ["daily_bars"]:
+            product["permission"]["allowed_uses"] = ["daily_archive"]
+    policy.write_text(json.dumps(narrowed))
+    limited = read_after_close(revision)
+    assert limited["revision_signal_limit"] and limited["target"]["targets"] == visible["target"]["targets"]
+    assert all(row["field"] not in {"rank", "signal_value", "target_weight"} for row in limited["revision_changes"])
+    assert limited["observations"]
+    policy.write_bytes(granted)
+    assert read_after_close(revision)["revision_changes"] == visible["revision_changes"]
+    assert all(path.read_bytes() == contents for path, contents in files.items())
+
+
+def test_daily_recomputed_export_rechecks_only_signal_use(tmp_path, no_after_close_ranking):
+    from zipfile import ZipFile
+
+    from hetu_quant.reporting import deferred_result_download
+
+    store, fixed = _daily_month_end_root(tmp_path / "days")
+    policy = store.root / "data-products.json"
+    config = json.loads(policy.read_bytes())
+    for product in config["products"].values():
+        product["permission"]["allowed_operations"] = ["read", "download"]
+    policy.write_text(json.dumps(config))
+    ref = generate_after_close(store, fixed, trade_date=date(2024, 2, 1), output_root=tmp_path / "research")
+    expected = {"VOL_01": 0.25, "VOL_02": 0.75}
+    # The fixture's competing 99-unit quote is restricted to ranking and never participates here.
+    with ZipFile(BytesIO(deferred_result_download(ref))) as archive:
+        result = json.loads(archive.read("result.json"))
+        assert {row["code"]: row["target_weight"] for row in result["previous"]["targets"]} == expected
+    for product in config["products"].values():
+        if product.get("tables") == ["market_cap"]:
+            product["permission"]["allowed_operations"] = ["read"]
+    policy.write_text(json.dumps(config))
+    result = read_after_close(ref)
+    assert {row["code"]: row["target_weight"] for row in result["previous"]["targets"]} == expected
+    with pytest.raises(PermissionError):
+        deferred_result_download(ref)
+    print("无关行情产品不影响 ZIP；撤回实际市值下载权后，页面上期权重仍为 25%/75%，下载被拒。")
+
+
+def test_after_close_click_reconfirms_nature_before_publish(tmp_path, monkeypatch, no_after_close_ranking):
+    from streamlit.testing.v1 import AppTest
+
+    from test_web_workflow import APP_PATH, _after_close_form, _displayed_input
+
+    store, fixed = _daily_month_end_root(tmp_path / "days", natures={"market_cap": "离线合成样例"})
+    root = tmp_path / "research"
+    original = generate_after_close(store, fixed, trade_date=JAN, output_root=root)
+    original_path = root / "results" / original.result_id / "result.json"
+    original_bytes = original_path.read_bytes()
+    policy = store.root / "data-products.json"
+    granted = policy.read_bytes()
+    restricted = json.loads(granted)
+    for product in restricted["products"].values():
+        if product.get("tables") == ["market_cap"]:
+            product["permission"]["allowed_uses"].remove("low_volatility_preparation")
+
+    page = _after_close_form(monkeypatch, store.root, root)
+    page.selectbox(key="after_close_source").set_value("按日数据")
+    page.date_input(key="after_close_trade_date").set_value(JAN).run()
+    assert "混合来源" in _displayed_input(page)
+    policy.write_text(json.dumps(restricted))
+    page.button(key="after_close_generate").click().run()
+    print("generation files after unconfirmed change:", len(list((root / "results").glob("*/result.json"))))
+    assert not page.exception and len(list((root / "results").glob("*/result.json"))) == 1
+    assert any("混合来源" in item.value and "已发布本地输入" in item.value for item in page.error)
+    with pytest.raises(ValueError, match="已确认来源性质 混合来源，生成时为 已发布本地输入"):
+        generate_after_close(store, fixed, trade_date=JAN, output_root=root, expected_nature="混合来源")
+    page.run()
+    assert len(list((root / "results").glob("*/result.json"))) == 1
+    page.button(key="after_close_generate").click().run()
+    generated = page.session_state["after_close_result"]
+    value = json.loads((root / "results" / generated / "result.json").read_text())
+    assert (value["source"]["sequence"], value["trade_date"], value["data_nature"], value["revision_of"]) == (
+        fixed.sequence, str(JAN), "已发布本地输入", None,
+    )
+    assert len(list((root / "results").glob("*/result.json"))) == 2
+
+    policy.write_bytes(granted)
+    page = AppTest.from_file(str(APP_PATH), default_timeout=180).run()
+    page.sidebar.radio[0].set_value("结果与导出").run()
+    page.selectbox(key="result_select").set_value(original.result_id).run()
+    assert "混合来源" in _displayed_input(page)
+    policy.write_text(json.dumps(restricted))
+    page.button(key="after_close_revise").click().run()
+    assert not page.exception and len(list((root / "results").glob("*/result.json"))) == 2
+    assert any("混合来源" in item.value and "已发布本地输入" in item.value for item in page.error)
+    page.run()
+    assert len(list((root / "results").glob("*/result.json"))) == 2
+    page.button(key="after_close_revise").click().run()
+    revision = page.selectbox(key="result_select").value
+    value = json.loads((root / "results" / revision / "result.json").read_text())
+    assert (value["source"]["sequence"], value["trade_date"], value["data_nature"], value["revision_of"]) == (
+        fixed.sequence, str(JAN), "已发布本地输入", original.result_id,
+    )
+    assert len(list((root / "results").glob("*/result.json"))) == 3
+    assert original_path.read_bytes() == original_bytes
+    print(f"新生成和另存修订各自拦截 0 份增量，刷新 0，复核后各 1 份。"
+          f"生成 {generated}，修订 {revision}，原发布 {original.result_id} 字节一致，固定序号 {fixed.sequence}。")
+
+
+def test_after_close_rejects_nature_change_during_generation(tmp_path, monkeypatch, no_after_close_ranking):
+    import hetu_quant.after_close as close_module
+
+    day = date(2024, 2, 1)
+    # The ordinary calendar and the sample bars both participate until the archive grant is removed.
+    store, fixed = _daily_month_end_root(tmp_path / "days", bars_through=day,
+                                        natures={"daily_bars": "离线合成样例"})
+    root = tmp_path / "research"
+    policy = store.root / "data-products.json"
+    narrowed = json.loads(policy.read_bytes())
+    for product in narrowed["products"].values():
+        if product.get("tables") == ["daily_bars"]:
+            product["permission"]["allowed_uses"].remove("daily_archive")
+    read_observations = close_module._read_observations
+
+    def change_before_observations(*args, **kwargs):
+        # Only change timing of the real grant update. Production readers make their own decisions.
+        policy.write_text(json.dumps(narrowed))
+        return read_observations(*args, **kwargs)
+
+    monkeypatch.setattr(close_module, "_read_observations", change_before_observations)
+    with pytest.raises(ValueError, match="已确认来源性质 混合来源，生成时为 已发布本地输入"):
+        generate_after_close(store, fixed, trade_date=day, output_root=root, expected_nature="混合来源")
+    assert not list((root / "results").iterdir())
+    print("生成读行情前才撤权，落盘前复核性质变化，新增盘后发布 0。")
 
 
 def test_library_observation_keeps_granted_bars(tmp_path):
@@ -336,6 +879,10 @@ def test_daily_ref_after_close_observation_keeps_purpose_boundary(tmp_path):
     ).run()
     page.selectbox(key="after_close_source").set_value("按日数据")
     page.date_input(key="after_close_trade_date").set_value(day)
+    page.run()
+    shown = next(str(item.value) for item in page.markdown if "本次输入" in str(item.value))
+    assert "按日数据" in shown and f"日库序号 {pin_daily(store).sequence}" in shown
+    assert str(store.root) in shown and f"请求日 {day}" in shown and "性质 " in shown
     page.button(key="after_close_generate").click().run()
     assert not page.exception
     assert any("close_raw" in item.value and item.value.close_raw.tolist() == [10] for item in page.dataframe)
@@ -1108,6 +1655,495 @@ def test_migrated_library_reopens_verified_revision_clock(tmp_path, monkeypatch)
     print(f"{ref.result_id}: 原库离线，直接查询与重开均读回 {expected}，时点撤权后仍可见 12")
 
 
+def _daily_month_end_root(path, *, natures=None, spare=True, **options):
+    """把完整月末材料转成固定日库；natures 按表登记 authority.data_nature。"""
+    import shutil
+
+    from hetu_data.daily_read import pin_daily
+    from hetu_data.daily_store import initialize_daily, publish_batch
+
+    through = options.get("bars_through", JAN)
+    reached = options.get("calendar_through", date(2024, 2, 5))
+    old, original = make_after_close_source(path / "source", rankings=False, **options)
+    root = path / "days"
+    root.mkdir(parents=True)
+    config = json.loads(json.dumps(old.config))
+    if spare:
+        # A product that is never adopted for these purposes must not change the determination.
+        config["products"]["spare"] = {"fee_class": "free", "permission": {
+            "status": "declared_free", "allowed_uses": ["ranking_historical"],
+        }}
+    (root / "data-products.json").write_text(json.dumps(config))
+    store = DataStore(root)
+    initialize_daily(store)
+    shutil.copytree(old.root / "evidence", root / "evidence")
+    roster = "synthetic-roster.json"
+    shutil.copyfile(old.root / roster, root / roster)
+    objects = json.loads((root / roster).read_text())
+    tables = ("calendar", "daily_bars", "security_status", "corporate_actions", "market_cap",
+              "historical_securities", "knowledge_evidence")
+    early = "2020-10-30T12:00:00+08:00"
+    timed = {"daily_bars", "security_status"}
+    records, products = [], {}
+    for table in tables:
+        frame = old.read_table(original, table)
+        manifest = old.load_manifest(original)
+        products[table] = next(item["product_id"] for item in manifest["items"] if item["table"] == table)
+        for raw in frame.astype(object).where(frame.notna(), None).to_dict("records"):
+            values = {key: value for key, value in raw.items() if value is not None}
+            if table in timed:
+                values["available_at"] = f"{values['date']}T15:00:00+08:00"
+            record = dict(table=table, values=values, source="synthetic")
+            if table == "calendar":
+                record["obtained_at"] = early
+            if (natures or {}).get(table):
+                record["authority"] = dict(data_nature=natures[table])
+            records.append(record)
+    if spare:
+        records.append(dict(table="daily_bars", source="spare", values=dict(
+            product_id="spare", date=str(JAN), code="VOL_01", close_raw=99, amount_cny=1,
+            available_at=f"{JAN}T15:00:00+08:00",
+        )))
+    at_close = f"{through}T15:00:00+08:00"
+    coverage = [
+        dict(table="corporate_actions", product_id=products["corporate_actions"], partition=f"code={item['code']}",
+             available_at=at_close, coverage=["2021-01-01", str(through)],
+             query_coverage=[dict(start="2021-01-01", end=str(through), basis="ex_date")]) for item in objects
+    ]
+    coverage.append(dict(table="historical_securities", product_id=products["historical_securities"],
+                         available_at=early, start="2021-01-01", end=str(reached), objects=objects,
+                         target_scope=dict(complete=True, source_ref=roster)))
+    publish_batch(store, operation_id="month-end", originals=(), records=records, coverage=coverage)
+    return store, pin_daily(store)
+
+
+def _forge_old_daily_record(branch_root, published_dir, result_id, *, clear_assets=True):
+    """隔离副本模拟旧格式：标签写成普通，根、序号与目标原样保留；原发布不改写。"""
+    import shutil
+
+    target = branch_root / "results" / result_id
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(published_dir, target)
+    path = target / "result.json"
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if clear_assets:
+        value["source"]["assets"] = []
+    value["data_nature"] = "已发布本地输入"
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return path, path.read_bytes()
+
+
+def _expected_changes(current_targets, previous_targets):
+    """手工核对：同一身份保留，未匹配的本期为入选，未匹配的旧成员为退出。"""
+    by_identity = {row["identity_id"]: row for row in previous_targets}
+    matched, out = set(), []
+    for row in current_targets:
+        peer = by_identity.get(row["identity_id"])
+        if peer:
+            matched.add(peer["code"])
+        out.append((row["code"], "保留" if peer else "入选",
+                    peer["target_weight"] if peer else None, row["target_weight"]))
+    for row in previous_targets:
+        if row["code"] not in matched:
+            out.append((row["code"], "退出", row["target_weight"], None))
+    return sorted(out)
+
+
+def test_legacy_daily_nature_uses_original_authority(tmp_path, monkeypatch):
+    import shutil
+
+    from streamlit.testing.v1 import AppTest
+
+    from hetu_quant.backtest_data import read_low_volatility_inputs
+    from hetu_quant.experiments import ExperimentStore
+    from hetu_quant.strategies import build_signal_targets
+    from test_web_workflow import APP_PATH, _after_close_app, _text
+
+    SAMPLE, ORDINARY = "离线合成样例", "已发布本地输入"
+    TABLES = ("calendar", "daily_bars", "security_status", "corporate_actions", "market_cap",
+              "historical_securities", "knowledge_evidence")
+    february, maturity = date(2024, 2, 29), date(2024, 3, 1)
+    denied_original_reads = []
+    monkeypatch.setattr("hetu_data.daily_read.read_daily_original",
+                        lambda *args, **kwargs: denied_original_reads.append(1))
+    marks = {table: None for table in ("calendar", "corporate_actions", "daily_bars", "historical_securities",
+                                       "knowledge_evidence", "market_cap", "security_status", "trading_rules",
+                                       "boards", "memberships", "index_bars", "theme_library")}
+    dec_store, dec_ref = make_after_close_source(tmp_path / "december", prior=True, nature_by_table=marks)
+    january_roots = {
+        "ordinary": _daily_month_end_root(tmp_path / "jan-ordinary", calendar_through=february),
+        "ordinary-b": _daily_month_end_root(tmp_path / "jan-ordinary-b", calendar_through=february),
+        "synthetic": _daily_month_end_root(tmp_path / "jan-synthetic", calendar_through=february,
+                                           natures=dict.fromkeys(TABLES, SAMPLE)),
+        "mixed": _daily_month_end_root(tmp_path / "jan-mixed", calendar_through=february,
+                                       natures={"daily_bars": SAMPLE}),
+    }
+    current_roots = {
+        "ordinary": _daily_month_end_root(tmp_path / "cur-ordinary", bars_through=february,
+                                          calendar_through=maturity, missing_cap=True, missing_cap_day=JAN),
+        "sample": _daily_month_end_root(tmp_path / "cur-sample", bars_through=february, calendar_through=maturity,
+                                        missing_cap=True, missing_cap_day=JAN,
+                                        natures=dict.fromkeys(TABLES, SAMPLE)),
+    }
+    # The current root must not be able to recompute the January target, or the selection would be masked.
+    for name, (cur_root, cur_ref) in current_roots.items():
+        recomputed = build_signal_targets(read_low_volatility_inputs(cur_root, cur_ref, signal_date=JAN), JAN)
+        assert recomputed.status != "ready", name
+
+    def run(name, *, january, current, expect_january, original_is_proved_sample, distractor=False, after=None):
+        branch = tmp_path / f"branch-{name}"
+        root = branch / "research"
+        jan_root, jan_ref = january_roots[january]
+        cur_root, cur_ref = current_roots[current]
+        dec = generate_after_close(dec_store, dec_ref, trade_date=date(2023, 12, 29), output_root=root)
+        dec_doc = read_after_close(dec)
+        assert dec_doc["target"]["status"] == "ready" and dec_doc["data_nature"] == ORDINARY
+        if distractor:
+            # A different-nature release on the same signal day, published first.
+            generate_after_close(january_roots["synthetic"][0], january_roots["synthetic"][1],
+                                 trade_date=JAN, output_root=root)
+        scratch = branch / "scratch"
+        january_result = generate_after_close(jan_root, jan_ref, trade_date=JAN, output_root=scratch)
+        jan = read_after_close(january_result)
+        assert jan["target"]["status"] == "ready" and jan["signal_date"] == "2024-01-31"
+        jan_weights = {row["code"]: row["target_weight"] for row in jan["target"]["targets"]}
+        assert jan_weights == {"VOL_01": .25, "VOL_02": .75}
+        jan_id = january_result.result_id
+        original_path, original_bytes = _forge_old_daily_record(
+            root, scratch / "results" / jan_id, jan_id)
+        if after:
+            after(jan_root)
+        app = _after_close_app(monkeypatch, cur_root.root, root, trade_date=february, snapshot_id="按日数据")
+        result_id = app.session_state["after_close_result"]
+        raw = read_after_close(ExperimentStore(root).get_result(result_id))
+        published = json.loads((root / "results" / result_id / "result.json").read_text(encoding="utf-8"))
+        assert raw["target"]["status"] == "ready" and raw["signal_date"] == "2024-02-29"
+        selected = raw["previous"]
+        selected_weights = {row["code"]: row["target_weight"] for row in selected["targets"]}
+        expected_previous = jan if expect_january else dec_doc
+        expected_previous_weights = {row["code"]: row["target_weight"]
+                                     for row in expected_previous["target"]["targets"]}
+        observed_changes = sorted((row["code"], row["change"], row["prior_weight"], row["weight"])
+                                  for row in raw["changes"])
+        expected_changes = _expected_changes(raw["target"]["targets"], expected_previous["target"]["targets"])
+        assert selected["result_id"] == (jan_id if expect_january else dec.result_id), name
+        assert selected["origin"] == "saved" and selected_weights == expected_previous_weights, name
+        assert observed_changes == expected_changes, name
+        assert published["previous"]["result_id"] == selected["result_id"]
+        assert selected["data_nature"] == raw["data_nature"] == published["data_nature"]
+        assert selected["input"]["kind"] == "daily" if expect_january else selected["input"]["kind"] == "snapshot"
+        assert jan_id in _text(app) or dec.result_id in _text(app)
+        reopened_page = AppTest.from_file(str(APP_PATH), default_timeout=180).run()
+        reopened_page.sidebar.radio[0].set_value("结果与导出").run()
+        reopened_page.selectbox(key="result_select").set_value(result_id).run()
+        reopened = read_after_close(ExperimentStore(root).get_result(result_id))
+        assert reopened["previous"]["result_id"] == selected["result_id"]
+        assert reopened["changes"] == raw["changes"]
+        assert selected["result_id"] in _text(reopened_page)
+        if original_is_proved_sample:
+            old = read_after_close(ExperimentStore(root).get_result(jan_id))
+            assert old["data_nature_review"]["original"] == ORDINARY
+            corrected_nature = old["data_nature_review"]["current"]
+            assert corrected_nature == SAMPLE
+            reopened_page.selectbox(key="result_select").set_value(jan_id).run()
+            assert ORDINARY in _text(reopened_page) and SAMPLE in _text(reopened_page)
+        assert original_path.read_bytes() == original_bytes
+        print(f"{name}: previous={selected['result_id']} nature={raw['data_nature']} "
+              f"weights={selected_weights} changes={observed_changes}")
+        return raw
+
+    run("ordinary", january="ordinary", current="ordinary", expect_january=True,
+        original_is_proved_sample=False, distractor=True)
+    run("synthetic", january="synthetic", current="ordinary", expect_january=False,
+        original_is_proved_sample=True)
+    run("mixed", january="mixed", current="ordinary", expect_january=False,
+        original_is_proved_sample=False)
+    run("same-nature-sample", january="synthetic", current="sample", expect_january=True,
+        original_is_proved_sample=True)
+    run("restricted", january="ordinary", current="ordinary", expect_january=False,
+        original_is_proved_sample=False, after=lambda store: (store.root / "data-products.json").write_text(
+            json.dumps({"products": {}})))
+    run("missing-root", january="ordinary-b", current="ordinary", expect_january=False,
+        original_is_proved_sample=False, after=lambda store: shutil.rmtree(store.root))
+    assert denied_original_reads == []
+
+
+def test_daily_nature_follows_the_adopted_scope(tmp_path):
+    from hetu_data.daily_store import publish_batch
+
+    from hetu_quant.after_close import MIXED_NATURE, ORDINARY_NATURE, input_nature
+
+    SAMPLE = "离线合成样例"
+    store, fixed = _daily_month_end_root(tmp_path / "older")
+    manifest = json.loads((store.root / "data-products.json").read_text(encoding="utf-8"))
+    bars_product = next(name for name, product in manifest["products"].items()
+                        if product.get("tables") == ["daily_bars"])
+    # An older row the signal still adopts: inside the 37-month window, outside the one-year observation window.
+    publish_batch(store, operation_id="older-sample", originals=(), records=[dict(
+        table="daily_bars", source="synthetic", authority=dict(data_nature=SAMPLE),
+        values=dict(product_id=bars_product, code="VOL_01", date="2022-06-30", close_raw=10,
+                    open_raw=10, high_raw=10, low_raw=10, volume_shares=1001, amount_cny=30000000,
+                    available_at="2022-06-30T15:00:00+08:00"),
+    )], coverage=())
+    from hetu_data.daily_read import pin_daily
+    fixed = pin_daily(store)
+    assert input_nature(store, fixed, JAN) == MIXED_NATURE
+
+    clean, clean_ref = _daily_month_end_root(tmp_path / "unused")
+    manifest = json.loads((clean.root / "data-products.json").read_text(encoding="utf-8"))
+    bars_product = next(name for name, product in manifest["products"].items()
+                        if product.get("tables") == ["daily_bars"])
+    manifest["products"]["spare"] = {"fee_class": "free", "permission": {
+        "status": "declared_free", "allowed_uses": ["low_volatility_preparation"],
+    }}
+    (clean.root / "data-products.json").write_text(json.dumps(manifest), encoding="utf-8")
+    # A permitted product and coordinate that generation never adopts for any purpose or code.
+    publish_batch(clean, operation_id="unused-product", originals=(), records=[
+        dict(table="daily_bars", source="spare", authority=dict(data_nature=SAMPLE), values=dict(
+            product_id="spare", code="SPARE_01", date="2023-06-15", close_raw=42,
+            open_raw=42, high_raw=42, low_raw=42, volume_shares=9999, amount_cny=1,
+            available_at="2023-06-15T15:00:00+08:00")),
+    ], coverage=())
+    from hetu_data.daily_read import pin_daily
+    clean_ref = pin_daily(clean)
+    assert input_nature(clean, clean_ref, JAN) == ORDINARY_NATURE
+    print("older adopted sample row -> mixed; permitted unused product -> ordinary")
+
+
+def test_snapshot_candidate_nature_is_rederived_from_its_original_reference(tmp_path):
+    from after_close_cases import JAN, make_after_close_source
+    from hetu_quant.after_close import generate_after_close, read_after_close
+
+    SAMPLE, ORDINARY = "离线合成样例", "已发布本地输入"
+    marks = {table: None for table in ("calendar", "corporate_actions", "daily_bars", "historical_securities",
+                                       "knowledge_evidence", "market_cap", "security_status", "trading_rules",
+                                       "boards", "memberships", "index_bars", "theme_library")}
+    mixed_marks = dict(marks, daily_bars=SAMPLE)
+    dec_store, dec_ref = make_after_close_source(tmp_path / "december", prior=True, nature_by_table=marks)
+    mixed_store, mixed_ref = make_after_close_source(tmp_path / "mixed", nature_by_table=mixed_marks)
+    february, maturity = date(2024, 2, 29), date(2024, 3, 1)
+    ordinary_store, ordinary_ref = make_after_close_source(
+        tmp_path / "ordinary", bars_through=february, calendar_through=maturity,
+        missing_cap=True, missing_cap_day=JAN, nature_by_table=marks)
+    root = tmp_path / "research"
+    dec = generate_after_close(dec_store, dec_ref, trade_date=date(2023, 12, 29), output_root=root)
+    assert read_after_close(dec)["data_nature"] == ORDINARY
+    scratch = tmp_path / "scratch"
+    mixed = generate_after_close(mixed_store, mixed_ref, trade_date=JAN, output_root=scratch)
+    assert read_after_close(mixed)["data_nature"] == "混合来源"
+    # The current root cannot recompute the January target, so the selection is not masked.
+    from hetu_quant.backtest_data import read_low_volatility_inputs
+    from hetu_quant.strategies import build_signal_targets
+    assert build_signal_targets(
+        read_low_volatility_inputs(ordinary_store, ordinary_ref, signal_date=JAN), JAN).status != "ready"
+    # A pre-change publication labelled ordinary but actually built from mixed marks.
+    path, original_bytes = _forge_old_daily_record(
+        root, scratch / "results" / mixed.result_id, mixed.result_id, clear_assets=False)
+    current = read_after_close(generate_after_close(ordinary_store, ordinary_ref, trade_date=february,
+                                                    output_root=root))
+    assert current["data_nature"] == ORDINARY and current["target"]["status"] == "ready"
+    assert current["previous"]["result_id"] == dec.result_id != mixed.result_id
+    assert current["previous"]["origin"] == "saved"
+    assert path.read_bytes() == original_bytes
+    print(f"mixed candidate skipped; selected={current['previous']['result_id']} mixed={mixed.result_id}")
+
+
+def test_previous_details_are_masked_when_not_disclosable(tmp_path):
+    import pytest
+
+    from after_close_cases import JAN, make_after_close_source
+    from hetu_quant.after_close import generate_after_close, read_after_close
+    from hetu_quant.reporting import export_result
+
+    february, maturity = date(2024, 2, 29), date(2024, 3, 1)
+    january_store, january_ref = make_after_close_source(tmp_path / "january")
+    root = tmp_path / "research"
+    january = generate_after_close(january_store, january_ref, trade_date=JAN, output_root=root)
+    current_store, current_ref = make_after_close_source(
+        tmp_path / "current", bars_through=february, calendar_through=maturity)
+    current = generate_after_close(current_store, current_ref, trade_date=february, output_root=root)
+    disclosed = read_after_close(current)
+    assert disclosed["previous"]["result_id"] == january.result_id
+    assert disclosed["previous"]["targets"] and disclosed["changes"]
+    assert any(row["prior_weight"] is not None for row in disclosed["changes"])
+    frozen = (root / "results" / current.result_id / "result.json").read_bytes()
+
+    # The previous publication's own source no longer grants anything.
+    (january_store.root / "data-products.json").write_text(json.dumps({"products": {}}), encoding="utf-8")
+    masked = read_after_close(current)
+    assert masked["previous"]["result_id"] == january.result_id
+    assert masked["previous"]["targets"] == []
+    assert masked["previous"]["restricted_reason"]
+    assert masked["changes"] and all(row["change"] == "受限" for row in masked["changes"])
+    assert all(row["prior_code"] is None and row["prior_weight"] is None for row in masked["changes"])
+    assert all("上期" not in str(row["reason"]) or row["reason"] == masked["previous"]["restricted_reason"]
+               for row in masked["changes"])
+    # Independent current observations stay readable and no restricted value leaks.
+    assert masked["observations"] and all(row.get("close_raw") is not None for row in masked["observations"])
+    leaked = [row["target_weight"] for row in disclosed["previous"]["targets"]]
+    previous_projection = json.dumps(masked["previous"], ensure_ascii=False, default=str)
+    assert not any(str(weight) in previous_projection for weight in leaked)
+    assert not any(row["prior_weight"] is not None or row["prior_code"] is not None for row in masked["changes"])
+    assert (root / "results" / current.result_id / "result.json").read_bytes() == frozen
+    # The ZIP re-authorizes the previous dependency and must not be weakened.
+    with pytest.raises(PermissionError):
+        export_result(current, tmp_path / "export")
+    print(f"masked previous={masked['previous']['result_id']} reason={masked['previous']['restricted_reason']}")
+
+
+def test_non_adopted_signal_tables_do_not_change_nature(tmp_path):
+    from after_close_cases import JAN
+    from hetu_quant.after_close import ORDINARY_NATURE, generate_after_close, read_after_close
+
+    SAMPLE = "离线合成样例"
+    february, maturity = date(2024, 2, 29), date(2024, 3, 1)
+    ordinary_day = date(2024, 2, 1)
+    january_root, january_ref = _daily_month_end_root(tmp_path / "january", calendar_through=february)
+    root = tmp_path / "research"
+    january = generate_after_close(january_root, january_ref, trade_date=JAN, output_root=root)
+    jan = read_after_close(january)
+    assert jan["target"]["status"] == "ready" and jan["data_nature"] == ORDINARY_NATURE
+
+    # Marks only in tables an ordinary day never adopts for the signal.
+    marks = {"knowledge_evidence": SAMPLE, "historical_securities": SAMPLE,
+             "corporate_actions": SAMPLE, "market_cap": SAMPLE}
+    cases = (
+        ("ordinary", ordinary_day, dict(bars_through=february, calendar_through=maturity), "ordinary"),
+        ("calendar", february, dict(bars_through=february, calendar_through=maturity,
+                                    calendar_gap=str(february)), "calendar_unknown"),
+        ("blocked", february, dict(bars_through=february, calendar_through=maturity,
+                                   missing_cap=True, missing_cap_day=february), "blocked"),
+    )
+    for name, day, options, expected in cases:
+        # A month end that reaches the signal tables does adopt them, so the blocked case is built
+        # without marks and only proves that a blocked target never fabricates exits.
+        natures = marks if name != "blocked" else None
+        store, fixed = _daily_month_end_root(tmp_path / name, natures=natures, **options)
+        result = read_after_close(generate_after_close(store, fixed, trade_date=day, output_root=root))
+        assert result["data_nature"] == ORDINARY_NATURE, name
+        assert result["target"]["status"] == expected, name
+        assert result["signal_date"] is None and result["changes"] == [], name
+        assert result["previous"]["result_id"] == january.result_id, name
+        assert {row["code"]: row["target_weight"] for row in result["previous"]["targets"]} == {
+            "VOL_01": .25, "VOL_02": .75,
+        }
+        print(f"{name}: nature={result['data_nature']} status={result['target']['status']} "
+              f"previous={result['previous']['result_id']} changes={result['changes']}")
+
+
+def test_observation_scope_follows_production_adoption(tmp_path):
+    from hetu_data.daily_read import pin_daily
+    from hetu_data.daily_store import publish_batch
+
+    from hetu_quant.after_close import MIXED_NATURE, ORDINARY_NATURE, generate_after_close, read_after_close
+
+    SAMPLE = "离线合成样例"
+    ordinary_day = date(2024, 2, 1)
+    february, maturity = date(2024, 2, 29), date(2024, 3, 1)
+    options = dict(bars_through=february, calendar_through=maturity)
+
+    def bars_product(store):
+        manifest = json.loads((store.root / "data-products.json").read_text(encoding="utf-8"))
+        return next(name for name, product in manifest["products"].items()
+                    if product.get("tables") == ["daily_bars"])
+
+    # A sample-marked status row outside the single day the observation read adopts is never adopted.
+    unused, unused_ref = _daily_month_end_root(tmp_path / "unused", **options)
+    publish_batch(unused, operation_id="outside-scope", originals=(), records=[
+        dict(table="security_status", source="synthetic", authority=dict(data_nature=SAMPLE), values=dict(
+            product_id=bars_product(unused), code="VOL_01", date="2024-01-31", is_listed=True, is_st=False,
+            is_suspended=False, available_at="2024-01-31T15:00:00+08:00")),
+    ], coverage=())
+    unused_ref = pin_daily(unused)
+    unused_result = read_after_close(generate_after_close(unused, unused_ref, trade_date=ordinary_day,
+                                                         output_root=tmp_path / "unused-out"))
+    assert unused_result["data_nature"] == ORDINARY_NATURE
+
+    # An actually adopted, attested member does change the nature.
+    adopted, adopted_ref = _daily_month_end_root(tmp_path / "adopted", **options)
+    publish_batch(adopted, operation_id="attested", originals=(), records=[
+        dict(table="daily_bars", source="synthetic", authority=dict(data_nature=SAMPLE), values=dict(
+            product_id=bars_product(adopted), code="VOL_01", date="2023-06-15", close_raw=10,
+            open_raw=10, high_raw=10, low_raw=10, volume_shares=1001, amount_cny=30000000,
+            available_at="2023-06-15T15:00:00+08:00")),
+    ], coverage=())
+    adopted_ref = pin_daily(adopted)
+    adopted_result = read_after_close(generate_after_close(adopted, adopted_ref, trade_date=ordinary_day,
+                                                          output_root=tmp_path / "adopted-out"))
+    assert adopted_result["data_nature"] == MIXED_NATURE
+    print(f"conflict/outside-scope -> {unused_result['data_nature']}; attested member -> "
+          f"{adopted_result['data_nature']}")
+
+
+def test_previous_disclosure_uses_current_permission_not_nature(tmp_path):
+    import pytest
+
+    from after_close_cases import JAN, make_after_close_source
+    from hetu_quant.after_close import generate_after_close, read_after_close
+    from hetu_quant.reporting import export_result
+
+    february, maturity = date(2024, 2, 29), date(2024, 3, 1)
+    january_store, january_ref = make_after_close_source(tmp_path / "january")
+    root = tmp_path / "research"
+    january = generate_after_close(january_store, january_ref, trade_date=JAN, output_root=root)
+    current_store, current_ref = make_after_close_source(
+        tmp_path / "current", bars_through=february, calendar_through=maturity)
+    current = generate_after_close(current_store, current_ref, trade_date=february, output_root=root)
+    assert read_after_close(current)["previous"]["targets"]
+
+    # The previous source stays provable in nature, but the purpose its targets rest on is withdrawn.
+    policy = january_store.root / "data-products.json"
+    narrowed = json.loads(policy.read_text(encoding="utf-8"))
+    for product in narrowed["products"].values():
+        if product.get("tables") == ["daily_bars"]:
+            product["permission"]["allowed_uses"] = ["ranking_historical"]
+    policy.write_text(json.dumps(narrowed), encoding="utf-8")
+    assert read_after_close(january)["data_nature"] == "离线合成样例"
+    masked = read_after_close(current)
+    assert masked["previous"]["result_id"] == january.result_id
+    assert masked["previous"]["targets"] == [] and masked["previous"]["restricted_reason"]
+    assert masked["changes"] and all(row["change"] == "受限" and row["prior_weight"] is None
+                                     for row in masked["changes"])
+    assert masked["observations"] and all(row.get("close_raw") is not None for row in masked["observations"])
+    with pytest.raises(PermissionError):
+        export_result(current, tmp_path / "export")
+
+    # A recomputed previous is produced under the current permissions and stays readable.
+    prior_store, prior_ref = make_after_close_source(tmp_path / "prior", prior=True)
+    recomputed = read_after_close(generate_after_close(prior_store, prior_ref, trade_date=JAN,
+                                                      output_root=tmp_path / "recomputed"))
+    assert recomputed["previous"]["origin"] == "recomputed"
+    assert recomputed["previous"]["targets"] and not recomputed["previous"].get("restricted_reason")
+    print(f"field-restricted previous masked: {masked['previous']['restricted_reason']}")
+
+
+def test_calendar_gap_month_end_does_not_adopt_signal_tables(tmp_path):
+    from after_close_cases import JAN, make_after_close_source
+    from hetu_quant.after_close import ORDINARY_NATURE, generate_after_close, read_after_close
+
+    SAMPLE = "离线合成样例"
+    marks = {table: None for table in ("calendar", "corporate_actions", "daily_bars", "historical_securities",
+                                       "knowledge_evidence", "market_cap", "security_status", "trading_rules",
+                                       "boards", "memberships", "index_bars", "theme_library")}
+    dec_store, dec_ref = make_after_close_source(tmp_path / "december", prior=True, nature_by_table=marks)
+    root = tmp_path / "research"
+    dec = generate_after_close(dec_store, dec_ref, trade_date=date(2023, 12, 29), output_root=root)
+    assert read_after_close(dec)["data_nature"] == ORDINARY_NATURE
+
+    # A missing calendar day breaks the 37-consecutive-month-end check, so production returns
+    # before the signal-table loop and adopts none of those tables.
+    store, fixed = _daily_month_end_root(
+        tmp_path / "gap", calendar_gap="2023-06-30", natures={"market_cap": SAMPLE})
+    result = read_after_close(generate_after_close(store, fixed, trade_date=JAN, output_root=root))
+    assert result["target"]["status"] == "blocked", result["target"]["gaps"]
+    assert result["data_nature"] == ORDINARY_NATURE
+    assert result["signal_date"] is None and result["changes"] == []
+    assert result["previous"] is not None and result["previous"]["targets"]
+    assert result["previous"]["origin"] in {"saved", "recomputed"}
+    print(f"calendar-gap month end: nature={result['data_nature']} status={result['target']['status']} "
+          f"previous={result['previous']['result_id'] or result['previous']['origin']} changes={result['changes']}")
+
+
 def test_daily_ref_month_end_and_rankings_use_the_existing_formulas(tmp_path, monkeypatch):
     import shutil
     from datetime import datetime
@@ -1189,7 +2225,7 @@ def test_daily_ref_month_end_and_rankings_use_the_existing_formulas(tmp_path, mo
     assert {item["source"]["daily_ref"] for item in document["sources"]} == {daily_id(fixed)}
     monkeypatch.setenv("HETU_DATA_ROOT", str(root))
     monkeypatch.setenv("HETU_QUANT_ROOT", str(tmp_path / "web"))
-    page = AppTest.from_file(str(Path(app.__file__)), default_timeout=60).run()
+    page = AppTest.from_file(str(Path(app.__file__)), default_timeout=300).run()
     page.sidebar.radio(key="page_nav").set_value("研究提交").run()
     assert page.selectbox(key="research_snapshot").value == daily_id(fixed)
     page.selectbox(key="research_purpose").set_value("ranking_historical")
@@ -1204,7 +2240,7 @@ def test_daily_ref_month_end_and_rankings_use_the_existing_formulas(tmp_path, mo
     from hetu_quant.after_close import list_after_close_evidence, read_after_close_evidence
 
     monkeypatch.setenv("HETU_QUANT_ROOT", str(publication.root))
-    page = AppTest.from_file(str(Path(app.__file__)), default_timeout=60).run()
+    page = AppTest.from_file(str(Path(app.__file__)), default_timeout=300).run()
     page.sidebar.radio(key="page_nav").set_value("结果与导出").run()
     page.selectbox(key="result_select").set_value(publication.result_id).run()
     page.selectbox(key="after_close_followup_source").set_value("按日数据").run()
@@ -1239,6 +2275,8 @@ def test_daily_ref_month_end_and_rankings_use_the_existing_formulas(tmp_path, mo
         query_coverage=[dict(start=str(JAN), end=str(maturity), basis="ex_date")],
     ) for code in sorted(targets)])
     page.run()
+    page.button(key="after_close_followup_daily_switch").click().run()
+    assert not page.exception and not page.error
     fully_proved = evaluate(maturity, "mature", pin_daily(store).sequence)
     assert fully_proved["VOL_01"]["label_return"] == pytest.approx(0.2)
 

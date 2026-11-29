@@ -61,10 +61,14 @@ class ExperimentStore(DataTaskStore):
         else:
             if not isinstance(definition, RankingDefinition):
                 raise TypeError("kind 'ranking' requires a RankingDefinition")
-            # B2：保存时把当时完整有效协议（默认配置 merge 覆盖参数）固化进定义，
-            # 之后修改 ranking-defaults.json 不影响本定义的结果。
-            from hetu_quant.ranking import freeze_ranking_protocol
+            # B2：已冻结定义原样保存；未冻结定义首次固化当时完整有效协议。
+            # 保存前先核对顶层标识与协议基准，冲突时零新增（不写 definitions/）。
+            from hetu_quant.ranking import (
+                check_ranking_benchmark,
+                freeze_ranking_protocol,
+            )
 
+            check_ranking_benchmark(definition)
             definition = freeze_ranking_protocol(definition)
             payload = ranking_definition_to_dict(definition)
         return self._save_payload(kind, payload)

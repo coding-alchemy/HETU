@@ -1,6 +1,7 @@
 """Requests, raw facts, and inspectable outputs for the factor library."""
 
 import json
+import math
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -43,6 +44,7 @@ class FactorResult:
     status: str
     rows: list[dict]
     gaps: list[dict]
+    _access: tuple[dict, ...] = field(default=(), repr=False, compare=False)
     _source_ref: object = field(default=None, repr=False, compare=False)
 
 
@@ -63,6 +65,10 @@ class FactorFacts:
     gaps: list[dict] = field(default_factory=list)
     versions: dict[str, list[dict]] = field(default_factory=dict)
     daily_authorizations: list[dict] = field(default_factory=list)
+    access: tuple[dict, ...] = ()
+    daily_proof_denials: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    daily_revision_selections: tuple[dict, ...] = ()
+    calendar_revision_selections: tuple[dict, ...] = ()
 
     def records(self, name, subject=None):
         frame = self.tables.get(name)
@@ -98,6 +104,7 @@ class FactorFacts:
             status,
             rows,
             gaps,
+            self.access,
         )
 
 
@@ -124,6 +131,13 @@ def check_conflict(row, field, *, any_field=False):
                 reason = "缺少与截止时点的分红原件匹配的原生表版本"
             elif any(item.get("matched") is False for item in evidence):
                 reason = "所选原生表与截止时点有效的分红公告不匹配"
+        elif any(item.get("observation_status") in ("missing_daily_value", "unmatched_daily_value")
+                 for item in evidence):
+            statuses = {item.get("observation_status") for item in evidence}
+            if statuses == {"missing_daily_value"}:
+                reason = "缺少与截止时点生效的日线原件匹配的原生表值"
+            elif statuses == {"unmatched_daily_value"}:
+                reason = "所选原生表值与截止时点生效的日线原件不匹配"
         elif any("observed_source_ref" in item and item.get("matched") is False for item in evidence):
             reason = "所选原生表金额与截止时点有效的财报凭据不匹配"
         elif any(item.get("observation_status") == "unavailable_at_cutoff" for item in evidence):
@@ -185,10 +199,14 @@ def number(row, field):
     check_revision_cycle(row, field)
     check_conflict(row, field)
     value = row.get(field)
+    denied = field in (row.get("_workbench_denied_proofs") or ())
+    reason = f"{field} 补证字段未获准" if denied else "字段值缺失或无效"
+    if field in (row.get("_workbench_denied_native") or ()):
+        reason = f"{field} 字段未获准"
     require(
         isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value),
         field,
-        "字段值缺失或无效",
+        reason,
         subject=row.get("code"),
         period=row.get("date") or row.get("period") or row.get("ex_date"),
         event=row.get("event_id"),
@@ -326,15 +344,150 @@ def parameter_identity(parameters):
     return json.dumps(parameters, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
+_PARAMETER_LABELS = {
+    "window": "统计最近多少个交易日", "skip": "跳过最近多少个交易日", "months": "自然月数",
+    "lag": "滞后交易日数", "days": "观察自然日数", "long": "长窗交易日数", "short": "短窗交易日数",
+    "vol_window": "波动窗口交易日数", "benchmark": "基准代码", "components": "因子分量",
+    "component": "因子分量", "mode": "统计口径", "group": "对象组", "market": "市场",
+    "event_id": "事项编号", "lower": "下分位", "upper": "上分位", "neutralize": "中性化",
+    "risk_amount": "风险金额", "multiple": "倍数", "epsilon": "稳定项", "target_vol": "目标波动",
+    "beta_window": "贝塔窗口交易日数", "top": "保留个数",
+    "max_levels": "最大档数", "lookback": "回看交易日数", "weights": "权重",
+    "threshold": "门槛", "cap": "上限", "risk_budget": "风险预算", "step": "步长", "base": "基准价",
+}
+# 同一键在不同公式里的动作不同；此处只覆盖普通表单最常用的读法。
+_FACTOR_PARAMETER_LABELS = {
+    "up_amount_share": {"window": "统计最近多少个交易日"},
+    "price_momentum": {"window": "比较相隔多少个交易日", "skip": "跳过最近多少个交易日"},
+    "absolute_momentum": {"window": "比较相隔多少个交易日", "skip": "跳过最近多少个交易日"},
+    "risk_adjusted_momentum": {"window": "比较相隔多少个交易日", "skip": "跳过最近多少个交易日"},
+    "relative_strength": {"window": "比较相隔多少个交易日", "skip": "跳过最近多少个交易日"},
+    "short_reversal": {"window": "比较相隔多少个交易日", "skip": "跳过最近多少个交易日"},
+}
+_PARAMETER_CHOICES = {
+    "mode": ("daily", "mean", "median", "sum"),
+    "basis": ("continuous", "raw"),
+    "filter": ("positive_return", "sma"),
+    "forecast_aggregation": ("equal_weight",),
+    "neutralize": ("industry", "size", "both"),
+}
+_EXTRA_PARAMETERS = {
+    "buyback_plan": ("event_id",),
+    "buyback_progress": ("event_id",),
+    "buyback_price_cap": ("event_id",),
+    "buyback_cancellation_purpose": ("event_id",),
+    "earnings_surprise": ("forecast_aggregation",),
+    "expected_growth": ("forecast_aggregation",),
+    "risk_adjusted_momentum": ("skip",),
+    "absolute_momentum": ("skip",),
+    "market_beta": ("beta_window",),
+    "residual_volatility": ("beta_window",),
+    "neutralized_score": ("component_parameters", "exposure_benchmark"),
+    "robust_cross_section_z": ("component_parameters",),
+    "cross_section_clip": ("component_parameters",),
+    "momentum_rank": ("component_parameters",),
+    "weighted_factor_score": ("neutralize", "exposure_benchmark", "benchmark", "beta_window"),
+}
+
+
+_MINIMUM_WINDOWS = {
+    "realized_volatility": 2,
+    "pair_hedge_beta": 3,
+    "pair_spread": 3,
+    "pair_spread_z": 3,
+    "pair_extreme_spread": 3,
+    "pair_cointegration": 5,
+    "pair_half_life": 4,
+    "pair_beta_drift": 3,
+}
+
+_POSITIVE_PARAMETERS = {
+    "atr_position_size": ("risk_amount", "multiple"),
+    "etf_dual_momentum": ("epsilon",),
+    "grid_geometric_level": ("base", "step"),
+    "grid_linear_level": ("base", "step"),
+    "positive_score_vol_weight": ("epsilon",),
+    "risk_adjusted_momentum": ("epsilon",),
+    "risk_budget_vol_weight": ("risk_budget",),
+    "robust_cross_section_z": ("epsilon",),
+    "sector_rotation_score": ("epsilon",),
+    "trend_vol_weight": ("target_vol", "cap"),
+    "vol_target_scale": ("target_vol", "epsilon"),
+    "weighted_factor_score": ("epsilon",),
+}
+
+
+def parameter_descriptions(definition):
+    defaults = {key: value for preset in definition.presets.values() for key, value in preset.items()}
+    for key in _EXTRA_PARAMETERS.get(definition.factor_id, ()):
+        defaults.setdefault(key, None)
+    descriptions = {}
+    for key, default in defaults.items():
+        nonnegative = key in ("skip", "months", "lag")
+        positive_integer = "window" in key or key in ("short", "long", "lookback", "days", "top", "max_levels")
+        unit = ("自然月" if key == "months" else "自然日" if key == "days" else
+                "交易日" if nonnegative or "window" in key or key in ("short", "long", "lookback") else
+                "小数" if key in ("threshold", "lower", "upper", "target_vol", "risk_budget", "cap") else "")
+        kind = (int if nonnegative or positive_integer else type(default) if default is not None else
+                dict if key == "component_parameters" else str)
+        minimum = 0 if nonnegative else 1 if positive_integer else None
+        if key == "window":
+            minimum = _MINIMUM_WINDOWS.get(definition.factor_id, minimum)
+        label = _FACTOR_PARAMETER_LABELS.get(definition.factor_id, {}).get(key, _PARAMETER_LABELS.get(key, key))
+        descriptions[key] = {
+            "label": label, "kind": kind, "unit": unit,
+            "choices": _PARAMETER_CHOICES.get(key, ()),
+            "minimum": minimum,
+        }
+    return descriptions
+
+
 def resolve_request(definition, request):
+    descriptions = parameter_descriptions(definition)
     parameters = {**definition.defaults, **request.parameters}
+    factor_id = definition.factor_id
     for key, value in parameters.items():
-        if key in ("skip", "months", "lag"):
-            require(type(value) is int and value >= 0, key, "需要非负整数")
-        elif "window" in key or key in ("short", "long", "lookback", "days", "top", "max_levels"):
-            require(type(value) is int and value > 0, key, "需要正整数")
-        elif isinstance(definition.defaults.get(key), str):
-            require(isinstance(value, str), key, "需要字符串")
-        elif isinstance(definition.defaults.get(key), (int, float)):
-            number(parameters, key)
+        require(key in descriptions, key, "未识别的参数")
+        spec = descriptions[key]
+        kind, minimum = spec["kind"], spec["minimum"]
+        if minimum is not None:
+            require(type(value) is int and value >= minimum, key, f"需要不小于 {minimum} 的整数")
+        elif kind is float:
+            require(type(value) in (int, float) and math.isfinite(value), key, "需要有限数值")
+        elif kind is int and key != "level":
+            require(type(value) in (int, float) and math.isfinite(value), key, "需要有限数值")
+        else:
+            require(type(value) is kind, key, f"参数类型须为 {kind.__name__}")
+        if spec["choices"]:
+            require(value in spec["choices"], key, "未识别的选项")
+    if factor_id == "pair_cointegration":
+        require(2 * parameters["lag"] + 3 <= parameters["window"], "lag", "协整样本无法支持该滞后阶数")
+    for key in _POSITIVE_PARAMETERS.get(factor_id, ()):
+        positive(parameters[key], key)
+    if factor_id == "atr_position_size":
+        require(parameters["direction"] in (-1, 1), "direction", "方向必须为 +1 或 −1")
+    if (
+        factor_id in ("market_beta", "rolling_return_correlation", "etf_tracking_error")
+        or (factor_id == "max_drawdown" and not parameters.get("months"))
+    ):
+        require(parameters["window"] >= 2, "window", "窗口至少为 2")
+    if factor_id == "sector_rotation_score":
+        weights = parameters["weights"]
+        require(
+            len(weights) == 4 and all(type(weight) in (int, float) and math.isfinite(weight) and weight >= 0
+                                      for weight in weights),
+            "weights", "需要四个事前非负权重",
+        )
+    if factor_id == "residual_volatility":
+        require(parameters["window"] >= 3, "window", "窗口至少为 3")
+    if "vol_window" in parameters:
+        require(parameters["vol_window"] >= 2, "vol_window", "窗口至少为 2")
+    if "benchmark" in parameters:
+        require(bool(parameters["benchmark"].strip()), "benchmark", "请补选基准")
+    if parameters.get("months"):
+        require(not parameters.get("skip"), "skip", "自然月预设不跳期")
+    if "short" in parameters and "long" in parameters:
+        require(parameters["short"] < parameters["long"], "short", "短窗必须小于长窗")
+    if "lower" in parameters and "upper" in parameters:
+        require(0 <= parameters["lower"] <= parameters["upper"] <= 1, "lower", "分位须在 0 到 1 之间且顺序正确")
     return replace(request, parameters=parameters)

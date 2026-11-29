@@ -21,6 +21,7 @@ def make_after_close_source(
     correction=False, action=None, prior=False, rankings=False, future_close=None, evaluation_split=None,
     rename=None, deny_export=False, daily_allowed_uses=None, amount_change=None,
     auxiliary_uses=None, suspended_code=None, missing_observations=(),
+    nature_by_table: dict[str, str | None] | None = None, missing_cap_day: date = JAN,
 ):
     case = make_backtest_case("history", variant="signal_pool")
     codes = tuple(f"VOL_{n:02d}" for n in range(1, 21))
@@ -63,7 +64,7 @@ def make_after_close_source(
             statuses.append(dict(code=ticker(code, day), date=day, is_listed=True, is_st=False,
                                  is_suspended=code == suspended_code and day == str(bars_through)))
         for day in ("2023-12-29", str(JAN), "2024-02-29", "2024-04-30", "2024-07-31"):
-            if (missing_cap and index == 2 and day == str(JAN)) or day > str(bars_through):
+            if (missing_cap and index == 2 and day == str(missing_cap_day)) or day > str(bars_through):
                 continue
             cap = {1: 1, 2: 3}.get(index, index) * 1e9
             caps.append(dict(code=ticker(code, day), date=day, market_cap_cny=cap,
@@ -153,6 +154,14 @@ def make_after_close_source(
         table: {"data_nature": "离线合成样例", **({"published_at": "2020-10-30T12:00:00+08:00"}
                                                if table == "calendar" else {})} for table in case["csvs"]
     }
+    # 导入前按表覆盖或移除样例标记；未列出的表保持既有默认。
+    for table, nature in (nature_by_table or {}).items():
+        if table not in case["source_metadata"]:
+            continue
+        if nature is None:
+            case["source_metadata"][table].pop("data_nature", None)
+        else:
+            case["source_metadata"][table]["data_nature"] = nature
     if deny_export:
         case["source_metadata"]["daily_bars"]["allow_export"] = False
     obtained = {table: f"{bars_through}T18:00:00+08:00" for table in frames if table != "knowledge_evidence"}

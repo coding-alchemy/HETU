@@ -1231,6 +1231,8 @@ def publish_after_close_evaluation(store, source, original, *, through) -> str:
     from hetu_quant.strategies import _factor_labels_for_signal
 
     publication = read_after_close(original)
+    if reason := publication["target"].get("restricted_reason"):
+        raise PermissionError(reason)
     signal_day = publication["signal_date"]
     boundary = str(through)
     if not signal_day or boundary < signal_day or datetime.combine(through, time(15), CN) > datetime.now(CN):

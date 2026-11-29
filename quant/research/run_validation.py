@@ -314,7 +314,8 @@ def _qualification_input_options(payload, store):
     return {}
 
 
-def _qualify_pending_trials(payload, store, needed, done, trials, *, preview=False, cancelled=None):
+def _qualify_pending_trials(payload, store, needed, done, trials, *, preview=False, cancelled=None,
+                            verified=None, checked=None):
     from hetu_quant.backtest import BacktestCancelled, prepare_backtest, validate_prepared_universe
     from hetu_quant.backtest_models import backtest_definition_from_dict
     from hetu_quant.data_research import require_frozen_trial_inputs
@@ -322,14 +323,16 @@ def _qualify_pending_trials(payload, store, needed, done, trials, *, preview=Fal
     trial_ids = {row["trial_id"] for row in needed}
     input_universes = require_frozen_trial_inputs(payload, store.root, trial_ids, trials) if trial_ids else {}
     input_options = _qualification_input_options(payload, store)
-    record_qualification = preview or bool(input_universes)
+    # 逐项核查条件与登记口径分开：预查与提交前复核照常核查，但不写资格记录。
+    check_each = preview or bool(input_universes)
+    record_qualification = not preview and bool(input_universes)
     report = None
     explicit = _resolved(trials)
     for row in needed:
         reference_trial = row["reference_trial"]
         prior = done.get(reference_trial)
         unbound = prior is not None and reference_trial not in explicit
-        if not (record_qualification or unbound):
+        if not (check_each or unbound):
             continue
         if cancelled is not None and cancelled():
             raise BacktestCancelled("cancelled during formal input qualification")
@@ -350,13 +353,56 @@ def _qualify_pending_trials(payload, store, needed, done, trials, *, preview=Fal
                     done[reference_trial] = _qualify_candidate_reference(
                         definition, store.root, bundle, prior, alternatives,
                     )
+                    if verified is not None:
+                        verified[reference_trial] = done[reference_trial]["run_id"]
             except (ValueError, FileNotFoundError) as error:
                 raise ValueError(f"{key}: {error}") from error
+        if checked is not None:
+            checked.append(key)
     return input_universes, report
 
 
-def preview_validation(payload, store, *, phase, trial_id):
-    """Read-only qualification of the same pending accounts the driver would run."""
+def _scope_facts(row: dict) -> dict:
+    """把一行试验定义压成页面可展示、可比较的执行范围事实。"""
+    definition = row["definition"]
+    protocol = definition["protocol"]
+    costs = protocol["costs"]
+    return dict(
+        trial_id=str(row["trial_id"]),
+        phase=str(row["phase"]),
+        strategy_id=str(definition["strategy_id"]),
+        start=str(definition["start"]),
+        end=str(definition["end"]),
+        lookback_months=definition["parameters"].get("lookback_months"),
+        warmup_months=int(protocol["warmup_months"]),
+        costs={
+            "commission_rate": float(costs["commission_rate"]),
+            "min_commission_cny": float(costs["min_commission_cny"]),
+            "slippage_rate": float(costs["slippage_rate"]),
+        },
+        statutory_rules_ref=costs.get("statutory_rules_ref"),
+        reference_trial=row["reference_trial"],
+        dependencies=list(row["dependencies"]),
+    )
+
+
+def _blocked_trial(needed, blocker):
+    """受阻消息以试验号开头时，该试验即已点名的一项，不再重复标为待核。"""
+    if not blocker:
+        return None
+    for row in needed:
+        if blocker.startswith(f"{row['trial_id']}: "):
+            return row["trial_id"]
+    return None
+
+
+def preview_execution(payload, store, *, phase, trial_id):
+    """只读读回本次实际执行范围与预算；不写资格记录、台账、队列或引擎。
+
+    返回（所选试验的资格报告, 范围）。范围含所选试验、有序待跑依赖、已核实
+    复用（试验号到运行号）、已用／上限／若获准预计新增、受阻原因与未核项。
+    失败只进入 blocker；preview_validation 仍按原约定抛出异常。
+    """
     from hetu_data.models import QualityReport
 
     ledger = _ledger_path(store.root, payload["study_id"])
@@ -365,15 +411,59 @@ def preview_validation(payload, store, *, phase, trial_id):
     selected, needed, done = _execution_scope(definitions, trials, store.root, phase, trial_id)
     if selected is None:
         raise ValueError(f"unknown trial: {trial_id}")
-    if not needed:
-        prior, _ = _read_reused_benchmark(
-            selected, done[selected["trial_id"]], store, trials, **_qualification_input_options(payload, store),
-        )
-        return QualityReport(True, (), (), {}, (f"复用已发布账户 {prior['run_id']}",))
-    _check_budget(payload, trials, needed)
-    _, report = _qualify_pending_trials(payload, store, needed, done, trials, preview=True)
-    _check_final_entry(payload, definitions, done, phase, ledger.parent / "final-entry.json")
-    _check_admission_evidence(payload, store.root)
+    maximum = int(payload["definition"]["protocol"]["trial_budget"]["max_runs"])
+    reused: dict[str, str] = {}
+    checked: list[str] = []
+    blocker = None
+    report = None
+    if needed:
+        try:
+            # 预查不传写台账参数：不登记 refused_budget 行，也不扣预算。
+            _check_budget(payload, trials, needed)
+            _, report = _qualify_pending_trials(
+                payload, store, needed, done, trials, preview=True,
+                verified=reused, checked=checked,
+            )
+            _check_final_entry(payload, definitions, done, phase, ledger.parent / "final-entry.json")
+            _check_admission_evidence(payload, store.root)
+        except (ValueError, FileNotFoundError) as error:
+            blocker = str(error)
+    else:
+        try:
+            prior, _ = _read_reused_benchmark(
+                selected, done[selected["trial_id"]], store, trials,
+                **_qualification_input_options(payload, store),
+            )
+        except (ValueError, FileNotFoundError) as error:
+            blocker = str(error)
+        else:
+            done[selected["trial_id"]] = prior
+            reused[selected["trial_id"]] = prior["run_id"]
+            checked.append(selected["trial_id"])
+            report = QualityReport(True, (), (), {}, (f"复用已发布账户 {prior['run_id']}",))
+    failed = _blocked_trial(needed, blocker)
+    scope = dict(
+        selected=_scope_facts(selected),
+        needed=[_scope_facts(row) for row in needed],
+        reused=dict(reused),
+        unverified=[row["trial_id"] for row in needed
+                    if row["trial_id"] not in checked and row["trial_id"] != failed],
+        used=_count_runs(trials),
+        maximum=maximum,
+        additional=len(needed),
+        can_run=blocker is None and report is not None and bool(report.can_run),
+        blocker=blocker,
+    )
+    return report, scope
+
+
+def preview_validation(payload, store, *, phase, trial_id):
+    """Read-only qualification of the same pending accounts the driver would run."""
+    report, scope = preview_execution(payload, store, phase=phase, trial_id=trial_id)
+    if scope["blocker"] is not None:
+        raise ValueError(scope["blocker"])
+    if report is None or not report.can_run:
+        raise ValueError(", ".join(report.limitations) if report else "preview blocked")
     return report
 
 

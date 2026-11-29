@@ -263,6 +263,7 @@ def test_page_cancel_and_retry_queued_job(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("HETU_QUANT_ROOT", str(root))
     app = AppTest.from_file(str(Path(app_module.__file__).resolve())).run()
     assert not app.exception
+    app.selectbox(key="job_detail").set_value(job.job_id).run()
     app.button(key=f"cancel::{job.job_id}").click().run()
     assert not app.exception
     assert service.get(job.job_id).state == "cancelled"

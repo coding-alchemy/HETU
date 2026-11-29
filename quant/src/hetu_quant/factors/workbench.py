@@ -46,6 +46,16 @@ def build_trial(source: TeachingSource | SnapshotRef | LibraryRef | DailyRef, re
             "请选择适用对象",
         )
     query = resolve_request(definition, request)
+    parameters = query.parameters
+    if query.factor_id == "robust_cross_section_z" and parameters["component"] == "traded_amount":
+        if "component_parameters" in parameters or parameters["mode"] != definition.defaults["mode"]:
+            # Apply the form's mode alias when freezing a new trial. Archived receipts replay their exact input.
+            component = {
+                **get_factor("traded_amount").defaults,
+                "mode": parameters["mode"],
+                **parameters.get("component_parameters", {}),
+            }
+            parameters.update(mode=component["mode"], component_parameters=component)
     component_requests(query)
     if source.root is not None:
         source = replace(source, root=source.root.expanduser().resolve())

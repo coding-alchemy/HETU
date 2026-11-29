@@ -36,21 +36,31 @@ _EXPORT_DENIAL = "该盘后结果含未获导出许可的输入"
 
 
 def _daily_download_scopes(release, ranking):
-    from hetu_quant.backtest_data import SIGNAL_LOOKBACK_MONTHS, _warmup_start
+    from hetu_quant.backtest_data import SIGNAL_LOOKBACK_MONTHS, _signal_cutoff, _warmup_start
     from hetu_quant.data import PURPOSE_TABLES
 
     day = release["trade_date"]
-    identities = release.get("identity_evidence", ())
-    if release.get("signal_date") or identities:
-        cutoff = datetime.fromisoformat(release["cutoff"])
+
+    def signal_scope(day, cutoff, identities, *, check_all=False):
         codes = {row["code"] for row in identities}
         start = str(_warmup_start(day, SIGNAL_LOOKBACK_MONTHS))
         yield "calendar", "low_volatility_preparation", start, day, (), None, cutoff
-        if codes:
+        if codes or check_all:
             for table in ("daily_bars", "historical_securities", "corporate_actions", "security_status", "market_cap",
                           "knowledge_evidence"):
                 yield table, "low_volatility_preparation", day if table == "market_cap" else start, day, codes, (
                     None), cutoff
+
+    identities = release.get("identity_evidence", ())
+    if release.get("signal_date") or identities:
+        yield from signal_scope(day, datetime.fromisoformat(release["cutoff"]), identities)
+    previous = release.get("previous") or {}
+    if previous.get("origin") == "recomputed":
+        previous_day = previous["signal_date"]
+        prior_basis = previous.get("_signal_basis") or {}
+        yield from signal_scope(previous_day, datetime.fromisoformat(previous.get("cutoff")
+                                                                    or _signal_cutoff(previous_day)),
+                                prior_basis.get("identities", ()), check_all=not prior_basis)
     if ranking:
         purpose = release["rankings"]["purpose"]
         cutoff = datetime.fromisoformat(release["rankings"]["as_of"])
@@ -82,6 +92,8 @@ def _require_daily_download(store, fixed, release, ranking):
     from hetu_data.daily_read import _known_at, _within, permitted_fields, validate_ref
     from hetu_data.daily_store import scan_rows
 
+    from hetu_quant.backtest_data import _SIGNAL_USE
+
     validate_ref(store, fixed)
     store = store.current_daily_permissions()
     _require_daily_observation_download(release)
@@ -108,12 +120,15 @@ def _require_daily_download(store, fixed, release, ranking):
             authority = row.get("authority") or {}
             if "allowed_uses" in authority and purpose not in authority["allowed_uses"]:
                 continue
+            readable = permitted_fields(store, row, purpose, "read")
+            # Readback has checked the frozen signal basis. Rows outside the signal grant
+            # cannot have supplied its evidence and have no download obligation.
+            if purpose == _SIGNAL_USE and not readable:
+                continue
             required = {field for field, value in values.items() if value is not None}
             if required:
                 used = True
-                if not required <= (
-                    permitted_fields(store, row, purpose, "read") & permitted_fields(store, row, purpose, "download")
-                ):
+                if not required <= readable & permitted_fields(store, row, purpose, "download"):
                     raise PermissionError(_EXPORT_DENIAL)
     if not used:
         raise PermissionError(_EXPORT_DENIAL)
@@ -189,6 +204,8 @@ def _nested_ranking(root, release):
 def require_after_close_download(result):
     from hetu_quant.after_close import _frozen_after_close, _reopen_legacy_observations, read_after_close
 
+    display = read_after_close(result)
+    _require_visible_observations(display)
     frozen = _frozen_after_close(result)
     queue = [frozen]
     checked = set()
@@ -207,13 +224,14 @@ def require_after_close_download(result):
             if dependency:
                 queue.append(_frozen_after_close(ResultRef(dependency, result.root, "limited")))
 
-    display = read_after_close(result)
-    _require_visible_observations(display)
     return display
 
 
 def _require_visible_observations(display):
-    if any(row.get("restricted_fields") for row in display["observations"]) or any(
+    if ((display.get("previous") or {}).get("restricted_reason")
+            or display["target"].get("restricted_reason") or display.get("revision_signal_limit")) or any(
+        row.get("restricted_fields") for row in display["observations"]
+    ) or any(
         gap.get("source_limit") for gap in display["observation_gaps"]
     ) or any("受限" in (row["before"], row["after"]) for row in display.get("revision_changes", ())):
         raise PermissionError(_EXPORT_DENIAL)

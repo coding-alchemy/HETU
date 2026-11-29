@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+from hetu_data.utils import _truthy
 
 from hetu_quant.backtest import TABLE_COLUMNS
 from hetu_quant.backtest_models import BacktestRef
@@ -172,19 +173,23 @@ def read_research_handoff_artifact(archive: Path, name: str) -> bytes:
 
 
 def research_handoff_summary(archive: Path, payload: dict, strategy_id: str) -> dict:
-    """从所选发布物的台账和评价提取各试验状态。"""
-    from hetu_quant.strategy_catalog import research_trial_states, research_trial_strategy
+    """从所选发布物的台账、清单和对应评价提取各试验状态。"""
+    from hetu_quant.strategy_catalog import (
+        _CONFLICT_ISSUE,
+        _MISSING_EVALUATION_ISSUE,
+        research_trial_strategy,
+        summarize_trials,
+    )
 
     index = payload["manifest"]
-    own_trials = {}
-    development_validation = []
-    latest_failure = None
+    records = []
     for trial in payload["trials"]:
         trial_id = trial.get("trial_id")
         run_id = trial.get("run_id")
         run = index["runs"].get(run_id, {})
         attached = bool(run) and run.get("trial_id") == trial_id
         owner = run.get("strategy_id") if attached else None
+        issue = None
         if attached and owner is None:
             # 旧版本清单的归属可从随包归档的原账户定义读取。
             name = f"runs/{run_id}/backtest.json"
@@ -192,37 +197,15 @@ def research_handoff_summary(archive: Path, payload: dict, strategy_id: str) -> 
                 account = json.loads(read_research_handoff_artifact(archive, name))
                 owner = account.get("definition", {}).get("strategy_id")
         if owner is None:
-            owner = research_trial_strategy(index["study_id"], trial)
+            try:
+                owner = research_trial_strategy(index["study_id"], trial)
+            except ValueError as error:
+                owner, issue = None, f"{_CONFLICT_ISSUE}：{error}"
         evaluation = payload["runs"][run_id]["evaluation"] if attached else {}
-        status = {
-            "trial_id": trial_id, "run_id": run_id, "status": trial.get("status"),
-            **research_trial_states(trial, evaluation),
-        }
-        if trial.get("detail"):
-            status["detail"] = trial["detail"]
-        if (trial.get("phase") == "development_validation"
-                or (isinstance(trial_id, str) and trial_id.startswith("dev_"))):
-            development_validation.append(status)
-        if owner == strategy_id:
-            own_trials.pop(trial_id, None)
-            own_trials[trial_id] = status
-        if trial.get("status") == "failed":
-            latest_failure = status
-
-    unknown = research_trial_states({}, {})
-    if index["study_id"] != "phase2-lowvol" or strategy_id != "low_volatility":
-        return {"statuses": next(reversed(own_trials.values()), unknown)}
-    final_main = own_trials.get("final_main")
-    summary = {
-        "statuses": final_main or {
-            **unknown, "trial_id": "final_main", "status": "missing", "economic_status": "not_evaluated",
-        },
-        "diagnostics": [own_trials[key] for key in ("final_double_costs", "final_capacity") if key in own_trials],
-        "latest_failure": latest_failure,
-    }
-    if final_main is None:
-        summary["development_validation"] = development_validation
-    return summary
+        if attached and not evaluation and issue is None:
+            issue = f"{_MISSING_EVALUATION_ISSUE}：{run_id} 未随包发布本次评价"
+        records.append((owner, trial, evaluation, issue))
+    return summarize_trials(index["study_id"], strategy_id, records)
 
 
 def read_backtest(ref: BacktestRef) -> dict[str, Any]:
@@ -333,6 +316,21 @@ def _published_table(run: Path, name: str) -> pd.DataFrame | None:
         return pd.read_parquet(path)
     except (OSError, ValueError, KeyError):
         return None
+
+
+def account_end_date(ref: BacktestRef, definition: dict) -> str | None:
+    """Use the execution calendar bundled with the publication to locate its final session."""
+    end = definition.get("end")
+    if end is None:
+        return None
+    calendar = _published_table(_run_dir(ref) / "bundle" / "tables", "calendar")
+    if calendar is not None and {"date", "is_trading_day"}.issubset(calendar):
+        dates = pd.to_datetime(calendar["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+        if dates.notna().all():
+            is_open = calendar["is_trading_day"].map(_truthy)
+            sessions = dates[dates.between(definition.get("start") or "", end) & is_open]
+            return sessions.max() if not sessions.empty else None
+    return end
 
 
 def _nav_values(rows: pd.DataFrame | None, column: str) -> dict[str, float] | None:

@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+from streamlit.testing.v1 import AppTest
+
 from backtest_cases import build_prepared_case_store, case_definition, make_backtest_case
 from hetu_quant import worker
 from hetu_quant.backtest import TABLE_COLUMNS
@@ -20,7 +22,6 @@ from hetu_quant.experiments import ExperimentStore
 from hetu_quant.jobs import JobService
 from hetu_quant.ui import app as app_module
 from hetu_quant.ui.backtest_page import _build_formal_definition
-from streamlit.testing.v1 import AppTest
 
 REPO = Path(__file__).resolve().parents[2]
 APP = Path(app_module.__file__).resolve()
@@ -140,6 +141,7 @@ def test_phase2_formal_web_real_engine_same_artifact_flow(tmp_path, monkeypatch)
     reopened = AppTest.from_file(str(APP)).run()
     assert job.job_id in set(reopened.dataframe[0].value['任务号'])
     reopened.sidebar.radio[0].set_value('回测').run()
+    reopened.radio(key="bt_view").set_value("查看已发布结果").run()
     reopened.selectbox(key='bt_result_select').set_value(ref.run_id).run()
     reopened.button(key='bt_export_zip').click().run()
     assert not reopened.exception
@@ -665,8 +667,9 @@ def test_preview_and_worker_check_pending_trial_universes(
 
 @pytest.mark.parametrize("cash_variant", [None, "conflict", "mismatch"])
 def test_mutually_exclusive_disposition_is_visible_at_admission_and_worker(tmp_path, monkeypatch, cash_variant):
-    from backtest_cases import build_disposition_case_store
     from hetu_data.archive import archive_requirements
+
+    from backtest_cases import build_disposition_case_store
     from hetu_quant import backtest, strategies
     from hetu_quant.backtest_models import backtest_definition_to_dict
     from hetu_quant.data_research import audit_research_coverage

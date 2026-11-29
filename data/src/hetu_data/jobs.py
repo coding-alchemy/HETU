@@ -70,6 +70,8 @@ class JobService:
             reason=row["reason"],
             output=Path(row["output"]) if row["output"] else None,
             retry_of_job_id=row["retry_of_job_id"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
         )
 
     def get(self, job_id: str) -> JobRecord:

@@ -174,6 +174,8 @@ def _finalize_table(name: str, frame: pd.DataFrame) -> pd.DataFrame:
 
 
 _TRUE_FLAGS = ("True", "1", "true")
+# 只有明确写出的假值才算"已证休市"；None/空串/nan/其他未知值一律日历待证。
+_FALSE_FLAGS = ("False", "0", "false")
 
 
 def _default_parameters() -> dict[str, object]:
@@ -200,12 +202,51 @@ def resolve_ranking_parameters(
     return _merge_parameters(_default_parameters(), overrides or {})
 
 
-def freeze_ranking_protocol(definition: RankingDefinition) -> RankingDefinition:
-    """把保存时点的完整有效协议固化进定义（B2 修复）。
+def _protocol_benchmark(protocol) -> tuple[str, Mapping]:
+    """取出协议基准标识；缺配置时拒绝继续，不静默采用默认值。"""
+    benchmark = protocol.get("benchmark")
+    if not isinstance(benchmark, Mapping):
+        raise ValueError("协议缺少 benchmark 配置，无法确认共同基准")
+    protocol_id = str(benchmark.get("benchmark_id", ""))
+    if not protocol_id:
+        raise ValueError("协议 benchmark.benchmark_id 为空，无法确认共同基准")
+    return protocol_id, benchmark
 
-    冻结后的定义携带 ``frozen_protocol``，run_ranking 只消费冻结值；
-    之后修改 ranking-defaults.json 不影响已保存定义的结果。
-    """
+
+def _raise_benchmark_conflict(
+    definition_id: str, protocol, origin: str
+) -> None:
+    protocol_id, benchmark = _protocol_benchmark(protocol)
+    raise ValueError(
+        f"benchmark_id 冲突：定义顶层 {definition_id}，"
+        f"{origin} {protocol_id}"
+        f"（{benchmark.get('code', '')} · {benchmark.get('return_basis', '')}）；"
+        "共同基准由冻结协议确定，不能改价或混排"
+    )
+
+
+def check_ranking_benchmark(definition: RankingDefinition) -> None:
+    """以冻结协议为准核对顶层基准标识；冲突时列出双方值并拒绝。"""
+    if definition.frozen_protocol is not None:
+        protocol = definition.frozen_protocol
+        origin = "冻结协议"
+    else:
+        protocol = resolve_ranking_parameters(definition.parameters)
+        origin = "当前协议"
+    protocol_id, _ = _protocol_benchmark(protocol)
+    if definition.benchmark_id != protocol_id:
+        _raise_benchmark_conflict(definition.benchmark_id, protocol, origin)
+
+
+def freeze_ranking_protocol(definition: RankingDefinition) -> RankingDefinition:
+    """首次冻结完整有效协议；已冻结的定义原样保留，不再合并当前默认值。"""
+    if definition.frozen_protocol is not None:
+        check_ranking_benchmark(definition)
+        return definition
+    protocol = resolve_ranking_parameters(definition.parameters)
+    protocol_id, _ = _protocol_benchmark(protocol)
+    if definition.benchmark_id != protocol_id:
+        _raise_benchmark_conflict(definition.benchmark_id, protocol, "当前协议")
     return RankingDefinition(
         as_of=definition.as_of,
         cutoff=definition.cutoff,
@@ -214,7 +255,7 @@ def freeze_ranking_protocol(definition: RankingDefinition) -> RankingDefinition:
         parameters=dict(definition.parameters),
         mode=definition.mode,
         market=definition.market,
-        frozen_protocol=resolve_ranking_parameters(definition.parameters),
+        frozen_protocol=protocol,
     )
 
 
@@ -295,18 +336,24 @@ def _price_frame(frame: pd.DataFrame, close_col: str) -> pd.DataFrame:
     )
 
 
-def run_ranking(
+def prepare_ranking_inputs(
     definition: RankingDefinition,
     data: SnapshotRef | DailyRef,
-    output_root: Path,
     *,
     as_of_boundary: bool = False,
-) -> ResultRef:
-    """执行一次两榜研究并发布结构化结果到 ``results/<result_id>/``。"""
+    record: bool = False,
+) -> dict[str, object]:
+    """执行前的必经判断：来源身份、共同截止、锚点、必需输入、基准与用途。
+
+    预查和直接提交以 ``record=False`` 只读调用；执行沿用
+    ``record=not as_of_boundary``。返回原评分段所需的已解析协议、筛选后
+    资料、交易日锚点、基准及 ``report``；run_ranking 不再另算第二套范围。
+    """
     if definition.mode != "free":
         raise AccessDenied("paid mode is not enabled (paid)")
     from hetu_quant.daily_research import DailyResearchInputs, daily_id
 
+    check_ranking_benchmark(definition)
     daily = isinstance(data, DailyRef)
     source_id = daily_id(data) if daily else data.snapshot_id
     if definition.snapshot_id != source_id:
@@ -314,7 +361,6 @@ def run_ranking(
             f"snapshot mismatch: definition {definition.snapshot_id}"
             f" vs data {source_id}"
         )
-    output_root = Path(output_root)
     store = DataStore(data.root)
     if definition.frozen_protocol is not None:
         # 已保存定义：只消费保存时冻结的完整协议，不读取当前默认配置
@@ -395,14 +441,38 @@ def run_ranking(
         )
 
     calendar = store.read_table(data, "calendar")
+    cutoff_str = definition.cutoff.isoformat()
+    cutoff_flags = {
+        str(flag)
+        for flag in calendar.loc[
+            calendar["date"].astype(str) == cutoff_str, "is_trading_day"
+        ]
+    }
+    if not cutoff_flags:
+        raise ValueError(
+            f"共同截止 {cutoff_str} 日历待证：该日无交易属性记录，"
+            "不能仅凭周几或不在开市日集合推断休市，不得回退或平移"
+        )
+    unknown_flags = cutoff_flags - set(_TRUE_FLAGS) - set(_FALSE_FLAGS)
+    if unknown_flags:
+        raise ValueError(
+            f"共同截止 {cutoff_str} 日历待证：交易属性"
+            f" {sorted(unknown_flags)} 无法确认，不得回退或平移"
+        )
+    if cutoff_flags & set(_TRUE_FLAGS) and cutoff_flags & set(_FALSE_FLAGS):
+        raise ValueError(
+            f"共同截止 {cutoff_str} 日历待证：同日交易属性记录冲突"
+            f" {sorted(cutoff_flags)}，不得回退或平移"
+        )
+    if cutoff_flags & set(_FALSE_FLAGS):
+        raise ValueError(f"共同截止 {cutoff_str} 非已收盘交易日，不能回退或平移")
     trading_days = sorted(
         str(day)
         for day, flag in zip(calendar["date"], calendar["is_trading_day"], strict=False)
         if str(flag) in _TRUE_FLAGS
     )
-    cutoff_str = definition.cutoff.isoformat()
     if cutoff_str not in trading_days:
-        raise ValueError(f"cutoff {cutoff_str} 非已收盘交易日，不能回退或平移")
+        raise ValueError(f"共同截止 {cutoff_str} 非已收盘交易日，不能回退或平移")
     anchor_6m = _anchor(
         trading_days,
         definition.cutoff - pd.DateOffset(months=int(boundaries["half_year_months"])),
@@ -496,9 +566,96 @@ def run_ranking(
         purpose=purpose,
         mode="free",
     )
-    report = store.qualify(request, data, record=not as_of_boundary)
+    report = store.qualify(request, data, record=record)
     if as_of_boundary and not report.can_run:
         raise ValueError("榜单时点或用途缺证：" + "；".join(report.limitations))
+    return {
+        "source_id": source_id,
+        "daily": daily,
+        "store": store,
+        "parameters": parameters,
+        "purpose": purpose,
+        "ranking_cfg": ranking_cfg,
+        "coverage_cfg": coverage_cfg,
+        "per_board": per_board,
+        "per_stock": per_stock,
+        "max_seats": max_seats,
+        "weights": weights,
+        "liquidity_cfg": liquidity_cfg,
+        "boundaries": boundaries,
+        "benchmark_cfg": benchmark_cfg,
+        "manifest": manifest,
+        "calendar": calendar,
+        "trading_days": trading_days,
+        "cutoff_str": cutoff_str,
+        "anchor_6m": anchor_6m,
+        "anchor_3y": anchor_3y,
+        "window_days": window_days,
+        "days_to_cutoff": days_to_cutoff,
+        "tail_days": tail_days,
+        "recent20_days": recent20_days,
+        "actions_unverified_reason": actions_unverified_reason,
+        "bars": bars,
+        "status": status,
+        "actions": actions,
+        "boards_tbl": boards_tbl,
+        "members_tbl": members_tbl,
+        "index_bars": index_bars,
+        "basis": basis,
+        "bench_code": bench_code,
+        "bench_frame": bench_frame,
+        "bench_close": bench_close,
+        "metric_params": metric_params,
+        "stock_codes": stock_codes,
+        "product_ids": product_ids,
+        "request": request,
+        "report": report,
+    }
+
+
+def run_ranking(
+    definition: RankingDefinition,
+    data: SnapshotRef | DailyRef,
+    output_root: Path,
+    *,
+    as_of_boundary: bool = False,
+) -> ResultRef:
+    """执行一次两榜研究并发布结构化结果到 ``results/<result_id>/``。"""
+    output_root = Path(output_root)
+    prepared = prepare_ranking_inputs(
+        definition, data, as_of_boundary=as_of_boundary, record=not as_of_boundary
+    )
+    parameters = prepared["parameters"]
+    source_id = prepared["source_id"]
+    store = prepared["store"]
+    coverage_cfg = prepared["coverage_cfg"]
+    per_board = prepared["per_board"]
+    per_stock = prepared["per_stock"]
+    max_seats = prepared["max_seats"]
+    weights = prepared["weights"]
+    liquidity_cfg = prepared["liquidity_cfg"]
+    benchmark_cfg = prepared["benchmark_cfg"]
+    manifest = prepared["manifest"]
+    cutoff_str = prepared["cutoff_str"]
+    trading_days = prepared["trading_days"]
+    anchor_3y = prepared["anchor_3y"]
+    window_days = prepared["window_days"]
+    tail_days = prepared["tail_days"]
+    recent20_days = prepared["recent20_days"]
+    actions_unverified_reason = prepared["actions_unverified_reason"]
+    bars = prepared["bars"]
+    status = prepared["status"]
+    actions = prepared["actions"]
+    boards_tbl = prepared["boards_tbl"]
+    members_tbl = prepared["members_tbl"]
+    index_bars = prepared["index_bars"]
+    basis = prepared["basis"]
+    bench_code = prepared["bench_code"]
+    bench_frame = prepared["bench_frame"]
+    bench_close = prepared["bench_close"]
+    metric_params = prepared["metric_params"]
+    stock_codes = prepared["stock_codes"]
+    report = prepared["report"]
 
     exclusions: list[dict[str, object]] = []
     as_of_str = definition.as_of.isoformat()
