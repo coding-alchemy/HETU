@@ -11,6 +11,7 @@ import json
 import shutil
 import uuid
 from collections.abc import Mapping
+from copy import copy as shallow_copy
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -496,12 +497,16 @@ class DataStore:
         config_path: Path | None = None,
         providers: Mapping[str, object] | None = None,
     ) -> None:
-        self.root = Path(root)
+        from hetu_data.daily_cutover import resolve_active_root
+
+        self.root = resolve_active_root(root)
         (self.root / "snapshots").mkdir(parents=True, exist_ok=True)
         (self.root / "results").mkdir(parents=True, exist_ok=True)
         if config_path is None:
             root_config = self.root / "data-products.json"
             config_path = root_config if root_config.exists() else None
+        self._daily_config_path = Path(config_path) if config_path is not None else self.root / "data-products.json"
+        self._daily_config_registered = config_path is not None
         if config_path is None:
             from importlib.resources import files
 
@@ -513,8 +518,22 @@ class DataStore:
         self._providers = dict(providers) if providers is not None else None
         self.invocations: list[dict[str, object]] = []
         self._manifest_cache: dict[str, tuple[tuple[int, ...], dict[str, object]]] = {}
+        self._collect_daily = False
 
     # ---- 准入 ----
+
+    def current_daily_permissions(self):
+        path = self._daily_config_path
+        try:
+            config = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            if self._daily_config_registered:
+                raise AccessDenied("registered product permissions are unavailable") from None
+            return self
+        self._daily_config_registered = True
+        source = shallow_copy(self)
+        source.config = config
+        return source
 
     def product(self, product_id: str) -> Mapping[str, object]:
         try:
@@ -602,9 +621,26 @@ class DataStore:
         return self.root / "snapshots" / snapshot_id
 
     def load_manifest(self, ref: SnapshotRef) -> dict[str, object]:
+        from hetu_data.daily_store import daily_state, legacy_operation, operation_receipt, stage_manifest
+
+        if Path(ref.root).resolve() != self.root.resolve() and daily_state(self):
+            mapped = legacy_operation(self, ref)
+            if mapped is None:
+                raise FileNotFoundError(f"legacy snapshot was not registered: {ref.root}/{ref.snapshot_id}")
+            ref = mapped
         path = self._snapshot_dir(ref.snapshot_id) / "manifest.json"
         if not path.exists():
-            raise FileNotFoundError(f"snapshot manifest missing: {ref.snapshot_id}")
+
+            if self._collect_daily:
+                _, staged = stage_manifest(self, ref.snapshot_id)
+                if staged is not None:
+                    return staged
+            try:
+                receipt = operation_receipt(self, ref)
+            except FileNotFoundError:
+                raise FileNotFoundError(f"snapshot manifest missing: {ref.snapshot_id}") from None
+            metadata = receipt["originals"]
+            return {**(metadata if isinstance(metadata, dict) else {}), "daily_operation": receipt}
         return json.loads(path.read_text(encoding="utf-8"))
 
     def _verify_hashes(self, ref: SnapshotRef, manifest: Mapping[str, object]) -> None:
@@ -624,6 +660,16 @@ class DataStore:
             for i in doc.get("items", [])
             if self.product(i["product_id"]).get("fee_class") == "paid"
         }
+        from hetu_data.daily_store import daily_state, publish_staged, stage_manifest
+
+        if daily_state(self):
+            if self._collect_daily:
+                stage_manifest(self, snapshot_id, document=doc)
+                return SnapshotRef(snapshot_id, self.root)
+            result = publish_staged(self, tmp_dir, snapshot_id, doc)
+            if tmp_dir.is_dir():
+                shutil.rmtree(tmp_dir)
+            return result
         self._year_layout(tmp_dir, doc)
         shutil.rmtree(tmp_dir / ".merge", ignore_errors=True)
         _write_json(tmp_dir / "manifest.json", doc)
@@ -789,11 +835,24 @@ class DataStore:
                 if column not in frame.columns:
                     frame[column] = None
             if len(frame):
-                keys = product.get("keys_by_table", {}).get(table_name, schema["keys"])
+                keys = self._standardization_keys(product, table_name, frame)
                 if frame.duplicated(subset=keys).any():
                     raise DataQualityError(f"duplicate key {keys} in {table_name} for {product_id}")
             out[table_name] = frame
         return out
+
+    def _standardization_keys(self, product, table, frame):
+        configured = product.get("keys_by_table", {}).get(table)
+        if configured is not None:
+            return configured
+        keys = TABLE_SCHEMAS[table]["keys"]
+        if table == "corporate_actions":
+            from hetu_data.daily_store import daily_state
+
+            if daily_state(self):
+                identity = [name for name in ("event_id", "announcement_ref", "source_ref") if name in frame.columns]
+                return [*keys, *identity]
+        return keys
 
     # ---- 分区 ----
 
@@ -1393,6 +1452,23 @@ class DataStore:
     def plan(self, request: DataRequest) -> dict:
         for pid in request.product_ids:
             self._check_scope(request, pid, "read")
+        from hetu_data.daily_store import daily_state, local_request_records
+
+        retained = []
+        state = daily_state(self)
+        if state and not request.refresh_from:
+            owner = self.current_daily_permissions()
+            remaining = []
+            for pid in request.product_ids:
+                piece = replace(request, product_ids=(pid,))
+                if local_request_records(owner, piece, state[1]) is not None:
+                    retained.append({"product_id": pid, "daily_sequence": state[1], "codes": list(piece.codes_for(pid)),
+                                     "coverage": [str(piece.start), str(piece.end)]})
+                else:
+                    remaining.append(pid)
+            if not remaining:
+                return dict(segments=[], reused_coverage=retained, gaps=[], refresh_segments=[])
+            request = replace(request, product_ids=tuple(remaining))
         published = self._published_manifests()
         plans = self._build_plans(request, published, dict(published))
         segments = [
@@ -1418,7 +1494,7 @@ class DataStore:
         ]
         return dict(
             segments=segments,
-            reused_coverage=reused,
+            reused_coverage=retained + reused,
             gaps=segments,
             refresh_segments=[s for s in segments if s["refresh"]],
         )
@@ -1447,7 +1523,6 @@ class DataStore:
         merge_sources = merge_sources or {}
         written: set[str] = set()
         for table_name, frame in tables.items():
-            schema = TABLE_SCHEMAS[table_name]
             table_dir = tmp_dir / "tables" / table_name
             table_dir.mkdir(parents=True, exist_ok=True)
             if product.get("kind") in CODELESS_KINDS:
@@ -1505,7 +1580,7 @@ class DataStore:
                     # 部分覆盖合并：旧段在前，重叠键保留旧值
                     old_frame = pd.read_parquet(merge[0])
                     part = pd.concat([old_frame, part], ignore_index=True)
-                    keys = product.get("keys_by_table", {}).get(table_name, schema["keys"])
+                    keys = self._standardization_keys(product, table_name, part)
                     part = part.drop_duplicates(subset=keys, keep="last" if request.refresh_from else "first")
                     if "|month=" in partition:
                         new_cov = self._requested_month_coverage(partition, request)
@@ -1563,7 +1638,7 @@ class DataStore:
                     else:
                         old_rows = pd.read_parquet(target)
                         combined = pd.concat([old_rows, part], ignore_index=True)
-                        keys = product.get("keys_by_table", {}).get(table_name, schema["keys"])
+                        keys = self._standardization_keys(product, table_name, combined)
                         if "revision_id" not in keys and combined.duplicated(subset=keys).any():
                             raise DataQualityError("overlapping same-batch facts require explicit revision identity")
                         part = combined.drop_duplicates(subset=keys, keep="first")
@@ -1646,11 +1721,18 @@ class DataStore:
 
     def import_files(self, manifest: Path, files: tuple[Path, ...]) -> SnapshotRef:
         with worker_lock(self.root, reentrant=True):
+            from hetu_data.daily_cutover import require_active_writer
+
+            require_active_writer(self.root)
             manifest_path = Path(manifest)
             manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
             mode = manifest_doc.get("mode", "free")
             items = manifest_doc["items"]
             available = {Path(file).name: Path(file) for file in files}
+            from hetu_data.daily_store import daily_state, recover_pending
+
+            if daily_state(self):
+                recover_pending(self)
             # 先完成全部准入与校验，再落盘
             for item in items:
                 product = self.product(item["product_id"])
@@ -1871,11 +1953,21 @@ class DataStore:
 
     def prepare(self, request: DataRequest, *, allow_acquire: bool = True) -> SnapshotRef:
         with worker_lock(self.root, reentrant=True):
+            from hetu_data.daily_cutover import require_active_writer
+
+            require_active_writer(self.root)
             for product_id in request.product_ids:
                 product = self.product(product_id)
                 self._check_scope(request, product_id, "read")
                 if not request.codes and product.get("kind") not in CODELESS_KINDS:
                     raise ValueError(f"codes required for {product_id}; empty codes only for catalog/calendar")
+
+            from hetu_data.daily_store import daily_state, prepare_local, recover_pending
+
+            if daily_state(self):
+                recover_pending(self)
+                if request.refresh_from is None and (local := prepare_local(self, request)) is not None:
+                    return local
 
             # 已发布清单全程只解析一次（恢复路径逐代码消费，避免重复解析放大）
             published = self._published_manifests()
@@ -2008,6 +2100,7 @@ class DataStore:
                                                                obtained_at=original["obtained_at"])
                             else:
                                 raw = provider.fetch(product_id, codes, seg_start, seg_end)
+                            obtained_at = original["obtained_at"] if replay else datetime.now(CN).isoformat()
                             raw_dir = tmp_dir / "raw" / product_id
                             raw_dir.mkdir(parents=True, exist_ok=True)
                             raw_name = (
@@ -2022,7 +2115,11 @@ class DataStore:
                                 "provider_responses"
                             ):
                                 raw_entry["query_observation"] = observation
-                            evidence = raw.attrs.get("query_evidence", [])
+                            evidence = [
+                                {"obtained_at": obtained_at, **record}
+                                if record.get("basis") == "ex_date" else record
+                                for record in raw.attrs.get("query_evidence", ())
+                            ]
                             if evidence:
                                 raw_entry["query_evidence"] = evidence
                             raw_files.append(raw_entry)
@@ -2297,20 +2394,68 @@ class DataStore:
             selected.append(str(path))
         return selected
 
+    def _read_daily_operation(self, manifest, name, columns, **scope):
+        from hetu_data.daily_read import permitted_fields, project_daily_rows
+        from hetu_data.daily_store import _DISCLOSURES, operation_rows, pending_disclosures
+
+        purpose = (manifest.get("request") or {}).get("purpose", "daily_archive")
+        receipt = manifest["daily_operation"]
+        bounds = {field: scope.pop(field) for field in ("start", "end") if field in scope and name in _DISCLOSURES}
+        rows = operation_rows(self, receipt, name, **scope)
+        current = self.current_daily_permissions()
+        cutoff = (manifest.get("request") or {}).get("as_of") if manifest.get("kind") == "prepare" else None
+        if cutoff or name in _DISCLOSURES:
+            instant = datetime.fromisoformat(cutoff) if cutoff else None
+            result = project_daily_rows(current, name, rows, columns, purpose, "read", instant, **bounds)
+            frame = result["rows"]
+            gaps = result["gaps"]
+            if pending := receipt.get("pending_review"):
+                by_location = {(row["sequence"], row["ordinal"]): row for row in pending_disclosures(
+                    self, max(item["member"]["sequence"] for item in pending), name,
+                )}
+                review = []
+                for entry in pending:
+                    member = entry["member"]
+                    row = by_location.get((member["sequence"], member["ordinal"]))
+                    if row is not None and permitted_fields(current, row, purpose, "read").intersection(columns):
+                        review.append(entry)
+                if review:
+                    gaps = [*review, *(gap for gap in gaps if gap["reason"] not in {"no_rows", "no_known_rows"})]
+            frame.attrs.update(sources=result["sources"], gaps=gaps)
+            return frame
+        permitted = []
+        for row in rows:
+            fields = permitted_fields(current, row, purpose, "read")
+            if fields.intersection(columns):
+                permitted.append({field: row["values"].get(field) for field in columns if field in fields})
+        return pd.DataFrame(permitted, columns=columns)
+
     def read_range(
         self, ref: SnapshotRef, name: str, *, codes: tuple[str, ...], start: date, end: date, columns: tuple[str, ...],
-        product_id: str | None = None,
+        product_id: str | None = None, all_codes: bool = False, evidence_columns: tuple[str, ...] = (),
     ) -> pd.DataFrame:
         """离线范围读取；日期两端包含。无时间列的静态表只按代码筛选。"""
         schema = TABLE_SCHEMAS.get(name)
         if schema is None or not columns or not set(columns).issubset(schema["columns"]):
             raise ValueError("unknown table or column")
+        if all_codes and (not product_id or self.product(product_id).get("fee_class") != "free"):
+            raise AccessDenied("读取全体对象要求指定免费产品")
         if start > end:
             raise ValueError("start must not exceed end")
         has_code = "code" in schema["columns"]
-        paths = self._range_files(ref, name, codes=codes if has_code else None, start=start, end=end,
+        from hetu_data.daily_store import daily_state
+
+        if daily_state(self):
+            manifest = self.load_manifest(ref)
+            if manifest.get("daily_operation"):
+                if has_code and not codes and not all_codes:
+                    return pd.DataFrame(columns=columns)
+                return self._read_daily_operation(manifest, name, columns,
+                                                  codes=codes if has_code or name == "share_exchanges" else (),
+                                                  start=start, end=end, product_id=product_id)
+        paths = self._range_files(ref, name, codes=codes if has_code and not all_codes else None, start=start, end=end,
                                  product_id=product_id)
-        if not paths or (has_code and not codes):
+        if not paths or (has_code and not codes and not all_codes):
             return pd.DataFrame(
                 {
                     c: pd.Series(dtype="float64" if query_column(name, c).startswith("TRY_CAST") else "object")
@@ -2322,32 +2467,54 @@ class DataStore:
         checked = list(
             dict.fromkeys([*columns, "product_id", *(["code"] if has_code else []), *([clock] if clock else [])])
         )
-        projection = ",".join(query_column(name, col) for col in checked)
         predicates, args = [], [paths]
         if product_id is not None:
             predicates.append('"product_id" = ?')
             args.append(product_id)
-        if has_code:
+        if has_code and not all_codes:
             predicates.append('"code" IN (SELECT unnest(?))')
             args.append(list(codes))
         if clock:
             predicates.append(f'"{clock}" BETWEEN ? AND ?')
             args.extend([start.isoformat(), end.isoformat()])
         order = [col for col in ("code", clock, "product_id", "source_ref") if col and col in checked]
-        sql = f"SELECT {projection} FROM read_parquet(?, union_by_name=true)"
+        tail = " FROM read_parquet(?, union_by_name=true)"
         if predicates:
-            sql += " WHERE " + " AND ".join(predicates)
-        sql += " ORDER BY " + ",".join(f'"{col}"' for col in order)
+            tail += " WHERE " + " AND ".join(predicates)
+        tail += " ORDER BY " + ",".join(f'"{col}"' for col in order)
         with duckdb.connect() as con:
-            frame = con.execute(sql, args).df()
+            available = set(con.read_parquet(paths, union_by_name=True).columns) if evidence_columns else set()
+            extras = tuple(column for column in evidence_columns
+                           if column not in checked and column.isidentifier() and column in available)
+            projection = ",".join([*(query_column(name, col) for col in checked), *(f'"{col}"' for col in extras)])
+            frame = con.execute(f"SELECT {projection}{tail}", args).df()
         mode = self.load_manifest(ref).get("mode", "free")
         for pid, own in frame.groupby("product_id", dropna=False):
             self.check_access(mode, self.product(str(pid)), operation="read")
             self._check_paid_rows(str(pid), own, name)
-        return frame.loc[:, list(columns)]
+        return frame.loc[:, [*columns, *extras]]
+
+    def read_evidence_registrations(self, ref, *, product_id, table, record_keys=None, record_fields=None):
+        paths = self._range_files(ref, "knowledge_evidence", product_id=product_id)
+        if not paths or record_keys == () or record_fields == ():
+            return pd.DataFrame(columns=TABLE_SCHEMAS["knowledge_evidence"]["columns"])
+        where = "product_id = ? AND table_name = ?"
+        args = [paths, product_id, table]
+        if record_keys is not None:
+            where += " AND record_key IN (SELECT unnest(?))"
+            args.append(list(record_keys))
+        if record_fields is not None:
+            where += " AND split_part(record_key, '|', -1) IN (SELECT unnest(?))"
+            args.append(list(record_fields))
+        with duckdb.connect() as con:
+            return con.execute(
+                f"SELECT * FROM read_parquet(?, union_by_name=true) WHERE {where}", args
+            ).df()
 
     def read_table(self, ref: SnapshotRef, name: str) -> pd.DataFrame:
         manifest = self.load_manifest(ref)
+        if manifest.get("daily_operation"):
+            return self._read_daily_operation(manifest, name, TABLE_SCHEMAS[name]["columns"])
         for entry in manifest.get("table_files", []):
             if entry["table"] == name:
                 self.check_access(manifest.get("mode", "free"), self.product(entry["product_id"]), operation="read")

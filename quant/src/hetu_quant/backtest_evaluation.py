@@ -1210,6 +1210,7 @@ def publish_after_close_evaluation(store, source, original, *, through) -> str:
     from uuid import uuid4
 
     from hetu_data.library import read_known_closes
+    from hetu_data.models import DailyRef
 
     from hetu_quant.after_close import (
         _frozen_evaluation_split,
@@ -1219,6 +1220,7 @@ def publish_after_close_evaluation(store, source, original, *, through) -> str:
         read_after_close,
     )
     from hetu_quant.backtest_data import (
+        _SIGNAL_USE,
         CN,
         _action_coverage,
         _complete_month_ends,
@@ -1246,11 +1248,16 @@ def publish_after_close_evaluation(store, source, original, *, through) -> str:
     split_unproved = publication.get("evaluation_split_unproved") or source_split.get("evaluation_split_unproved")
     effective = min(boundary, split) if split else boundary
     targets = publication["target"]["targets"]
-    actions, actions_denied, action_entries = _signal_table(store, source, "corporate_actions")
-    _, bars_denied, _ = _signal_table(store, source, "daily_bars")
+    effective_end = date.fromisoformat(effective)
+    actions, actions_denied, action_entries = _signal_table(
+        store, source, "corporate_actions", purpose=_SIGNAL_USE, cutoff=at, end=effective_end,
+    )
+    _, bars_denied, _ = _signal_table(store, source, "daily_bars", purpose=_SIGNAL_USE, cutoff=at, end=effective_end)
     codes = tuple(r["code"] for r in targets)
-    closes, _ = read_known_closes(store, source, codes=codes, start=date.fromisoformat(signal_day),
-                                  end=date.fromisoformat(effective), at=at) if not bars_denied else (pd.DataFrame(), [])
+    closes = pd.DataFrame()
+    if not bars_denied:
+        closes, _ = read_known_closes(store, source, codes=codes, start=date.fromisoformat(signal_day),
+                                      end=effective_end, at=at, purpose=_SIGNAL_USE)
     rows = []
     for h, maturity_month in expected.items():
         end = pd.Period(maturity_month, freq="M").end_time.date().isoformat()
@@ -1271,11 +1278,18 @@ def publish_after_close_evaluation(store, source, original, *, through) -> str:
             initial = [fact for fact in publication["close_evidence"]
                        if fact["code"] == code and fact["date"] == signal_day]
             covered = _action_coverage(action_entries, code, signal_day, mature)
-            if bars_denied or not len(initial) or not covered or actions_denied:
-                rows.append(dict(**base, status="limited", reason="原收盘、评价用途许可或行动覆盖缺证"))
+            reason = None
+            if not initial:
+                reason = "原信号收盘价缺证或当前不可查阅"
+            elif bars_denied or actions_denied:
+                reason = "评价使用的行情或公司行动未获当前许可"
+            elif not covered:
+                reason = f"公司行动覆盖缺证：{signal_day} 至 {mature}"
+            if reason:
+                rows.append(dict(**base, status="limited", reason=reason))
                 continue
             events, gaps = _signal_action_inputs(
-                actions[actions.code.eq(code)], signal_day, mature, knowledge_day=boundary,
+                actions[actions.code.eq(code)], signal_day, mature, knowledge_day=boundary, codes=(code,),
             )
             own = closes[closes.code.eq(code) & closes.date.gt(signal_day) & closes.date.le(mature)]
             window = pd.concat([pd.DataFrame(initial), own], ignore_index=True)
@@ -1291,12 +1305,20 @@ def publish_after_close_evaluation(store, source, original, *, through) -> str:
     identifier = f"eval-{uuid4().hex[:12]}"
     parent = original.root / "after-close-evaluations"
     parent.mkdir(parents=True, exist_ok=True)
-    source_id = getattr(source, "library_id", None) or source.snapshot_id
+    if isinstance(source, DailyRef):
+        from hetu_quant.daily_research import daily_id
+
+        evaluation_source = dict(root=str(source.root.resolve()), id=daily_id(source), kind="daily",
+                                 root_id=source.root_id, sequence=source.sequence)
+    else:
+        evaluation_source = dict(root=str(source.root.resolve()), id=getattr(source, "library_id", None)
+                                 or source.snapshot_id)
+    evaluation_source.update(purpose=_SIGNAL_USE, cutoff=at.isoformat(), effective_end=effective)
     with TemporaryDirectory(prefix=".tmp-", dir=parent) as scratch:
         staging = Path(scratch)
         _publish_json(staging / "evaluation.json", dict(
             evaluation_id=identifier, **origin, through=boundary, horizons=rows,
-            source=dict(root=str(store.root.resolve()), id=source_id), generated_at=datetime.now(CN).isoformat(),
+            source=evaluation_source, generated_at=datetime.now(CN).isoformat(),
         ))
         staging.rename(parent / identifier)
     link_after_close_evidence(original.root, original.result_id, signal_date=date.fromisoformat(signal_day),

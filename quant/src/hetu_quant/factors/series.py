@@ -3,11 +3,13 @@
 import numpy as np
 
 from .core import MissingFact, check_conflict, event_in_window, money_in_yuan, number, positive, quotation, require
-from .sources import known_records
+from .sources import calendar_market, known_records, open_calendar_days
 
 
 def sessions(facts, request, market=None, *, calendar_id=None):
     end = str(request.trade_date)
+    if market_calendar := getattr(facts, "market_calendar", None):
+        return sorted(open_calendar_days(market_calendar(market, calendar_id, end)))
 
     def belongs(row):
         if calendar_id and row.get("calendar_id"):
@@ -26,12 +28,30 @@ def sessions(facts, request, market=None, *, calendar_id=None):
     )
 
 
+def calendar_dependencies(calendar, start, end):
+    return [rows for day, rows in sorted(calendar.items())
+            if start <= day <= end and len({row.get("is_trading_day") for row in rows}) == 1]
+
+
+def require_consistent_calendar(calendar, start, end, subject):
+    for day, witnesses in sorted(calendar.items()):
+        if start <= day <= end and len({row.get("is_trading_day") for row in witnesses}) > 1:
+            raise MissingFact("calendar", "窗口内交易日历冲突", subject=subject, period=day)
+
+
 def daily(
     facts, request, code, count=None, *, previous=False, table="daily_bars",
     continuous=False, market=None, calendar_id=None,
 ):
-    days = sessions(facts, request, market, calendar_id=calendar_id)
-    require(days and days[-1] == str(request.trade_date), "calendar", "缺少当日交易日或窗口日历", subject=code)
+    observation = str(request.trade_date)
+    calendar = None
+    if market_calendar := getattr(facts, "market_calendar", None):
+        calendar = market_calendar(market or calendar_market(code), calendar_id, observation)
+        require_consistent_calendar(calendar, observation, observation, code)
+        days = sorted(open_calendar_days(calendar))
+    else:
+        days = sessions(facts, request, market, calendar_id=calendar_id)
+    require(days and days[-1] == observation, "calendar", "缺少当日交易日或窗口日历", subject=code)
     if previous:
         days = days[:-1]
     if count is not None:
@@ -47,6 +67,8 @@ def daily(
             }
         )
     if days:
+        if calendar is not None:
+            require_consistent_calendar(calendar, days[0], observation, code)
         undocumented = sorted(day for day in observed if days[0] <= day <= days[-1] and day not in days)
         if undocumented:
             raise MissingFact("calendar", "窗口内有行情的日期缺交易日历凭据", subject=code, period=undocumented[0])
@@ -65,6 +87,8 @@ def daily(
             reason = "所需交易日超出产品授权期间" if restricted else ("已证停牌" if suspended else "交易日行情缺失")
             raise MissingFact(field, reason, subject=code, period=day, evidence=authorization if restricted else None)
     rows = [observed[day] for day in days]
+    if rows and calendar is not None:
+        rows[0] = dict(rows[0], _workbench_calendar=calendar_dependencies(calendar, days[0], observation))
     return continuous_prices(facts, request, code, rows) if continuous else rows
 
 

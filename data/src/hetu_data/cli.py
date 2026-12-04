@@ -24,7 +24,7 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--output", type=Path, required=True)
     plan.add_argument("--request", type=Path, required=True)
     plan.add_argument("--contracts", type=Path, required=True)
-    source = query.add_mutually_exclusive_group(required=True)
+    source = query.add_mutually_exclusive_group()
     source.add_argument("--snapshot")
     source.add_argument("--library")
     query.add_argument("--codes", required=True)
@@ -33,10 +33,31 @@ def main(argv: list[str] | None = None) -> int:
     query.add_argument("--columns", required=True)
     query.add_argument("--markets", default="")
     query.add_argument("--predicates", type=json.loads, default=[])
+    initialize = commands.add_parser("init-daily")
+    initialize.add_argument("--root", type=Path, required=True)
+    migrate = commands.add_parser("migrate-daily-snapshot")
+    migrate.add_argument("--root", type=Path, required=True)
+    migrate.add_argument("--source", type=Path, required=True)
+    migrate.add_argument("--snapshot", required=True)
+    migrate_library = commands.add_parser("migrate-daily-library")
+    migrate_library.add_argument("--root", type=Path, required=True)
+    migrate_library.add_argument("--source", type=Path, required=True)
+    migrate_library.add_argument("--library", required=True)
+    cutover = commands.add_parser("daily-cutover")
+    transitions = cutover.add_subparsers(dest="transition", required=True)
+    for step in ("register", "activate", "rollback"):
+        command = transitions.add_parser(step)
+        command.add_argument("--control", type=Path, required=True)
+        if step == "register":
+            command.add_argument("--legacy", type=Path, required=True)
+        elif step == "activate":
+            command.add_argument("--daily", type=Path, required=True)
+            command.add_argument("--fallback", type=Path, required=True)
     libraries = commands.add_parser("libraries")
     libraries.add_argument("--root", type=Path, required=True)
     worker = commands.add_parser("worker")
     worker.add_argument("--root", type=Path, required=True)
+    worker.add_argument("--scheduled", action="store_true")
     worker_mode = worker.add_mutually_exclusive_group()
     worker_mode.add_argument("--once", action="store_true")
     worker_mode.add_argument("--job-id")
@@ -81,6 +102,8 @@ def main(argv: list[str] | None = None) -> int:
         from hetu_data.worker import main as worker_main
 
         selected = ["--job-id", args.job_id] if args.job_id else ["--once"] if args.once else []
+        if args.scheduled:
+            selected = [*selected, "--scheduled"]
         return worker_main(["--root", str(args.root), *selected])
     try:
         if args.command == "backup":
@@ -100,11 +123,37 @@ def main(argv: list[str] | None = None) -> int:
                 result = packed_backup.execute_packed_backup(DataStore(args.root), args.plan)
             print(json.dumps(result, ensure_ascii=False))
             return 0
+        if args.command == "daily-cutover":
+            from hetu_data.daily_cutover import _read, activate_daily, register_cutover, rollback_daily
+
+            if args.transition == "register":
+                register_cutover(args.control, args.legacy)
+            elif args.transition == "activate":
+                activate_daily(args.control, args.daily, args.fallback)
+            else:
+                rollback_daily(args.control)
+            print(json.dumps(_read(args.control), ensure_ascii=False))
+            return 0
         store = DataStore(args.root)
-        if args.command == "submit":
+        if args.command == "init-daily":
+            from hetu_data.daily_store import initialize_daily
+
+            print(json.dumps({"root_id": initialize_daily(store)}))
+        elif args.command == "migrate-daily-snapshot":
+            from hetu_data.daily_migration import migrate_snapshot
+            from hetu_data.daily_store import operation_receipt
+
+            ref = migrate_snapshot(store, SnapshotRef(args.snapshot, args.source))
+            print(json.dumps(operation_receipt(store, ref), ensure_ascii=False))
+        elif args.command == "migrate-daily-library":
+            from hetu_data.daily_migration import migrate_library
+
+            ref = migrate_library(store, LibraryRef(args.library, args.source))
+            print(json.dumps({"origin_root": str(ref.root), "library_id": ref.library_id}, ensure_ascii=False))
+        elif args.command == "submit":
             from hetu_data.catalog import DataTaskStore
             from hetu_data.jobs import submit_update_plan
-            job = submit_update_plan(DataTaskStore(args.root), json.loads(args.plan.read_text()), args.submission_id)
+            job = submit_update_plan(DataTaskStore(store.root), json.loads(args.plan.read_text()), args.submission_id)
             print(json.dumps(dict(definition_id=job.definition_id, job_id=job.job_id)))
         elif args.command == "plan":
             request = data_request_from_dict(json.loads(args.request.read_text()))
@@ -112,13 +161,21 @@ def main(argv: list[str] | None = None) -> int:
             args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
         elif args.command == "libraries":
             print(json.dumps(list_libraries(store), ensure_ascii=False))
-        elif args.library:
+        elif args.library or not args.snapshot:
+            if args.library:
+                ref = LibraryRef(args.library, args.root)
+            else:
+                from hetu_data.daily_read import pin_daily
+
+                ref = pin_daily(store)
             result = query_library(
-                store, LibraryRef(args.library, args.root),
+                store, ref,
                 codes=tuple(args.codes.split(",")), markets=tuple(args.markets.split(",")) if args.markets else (),
                 start=args.start, end=args.end, columns=tuple(args.columns.split(",")),
-                predicates=tuple(args.predicates),
+                predicates=tuple(args.predicates), operation="download" if not args.library else "read",
             )
+            if not args.library and result["bars"].empty:
+                raise ValueError("no authorized matching rows for export")
             result["bars"].to_csv(args.output, index=False)
         else:
             if args.markets or args.predicates:

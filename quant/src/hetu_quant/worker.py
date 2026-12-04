@@ -119,8 +119,10 @@ def run_job(job_id: str, store: ExperimentStore, data: DataStore):
             if definition.mode != "free":
                 raise PermissionError("paid mode is not enabled (paid)")
             # 重读冻结定义（store.read_definition），不使用页面残留默认值
-            ref = SnapshotRef(definition.snapshot_id, data.root)
-            data.load_manifest(ref)
+            from hetu_quant.daily_research import registered_daily_ref
+
+            if registered_daily_ref(data, definition.snapshot_id) is None:
+                data.load_manifest(SnapshotRef(definition.snapshot_id, data.root))
             _raise_if_cancelled(service, job_id)
             stage = "compute"
 
@@ -160,8 +162,12 @@ def run_job(job_id: str, store: ExperimentStore, data: DataStore):
             stage = "access"
             if definition.mode != "free":
                 raise PermissionError("paid mode is not enabled (paid)")
-            ref = SnapshotRef(definition.snapshot_id, data.root)
-            data.load_manifest(ref)
+            from hetu_quant.daily_research import registered_daily_ref
+
+            ref = registered_daily_ref(data, definition.snapshot_id)
+            if ref is None:
+                ref = SnapshotRef(definition.snapshot_id, data.root)
+                data.load_manifest(ref)
             _raise_if_cancelled(service, job_id)
             stage = "compute"
             result = _execute_ranking(definition, ref, data.root)

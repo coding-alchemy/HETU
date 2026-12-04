@@ -20,7 +20,7 @@ from hetu_data.archive import (
 )
 from hetu_data.jobs import JobService, submit_update_plan
 from hetu_data.library import list_libraries, load_library, query_library
-from hetu_data.models import LibraryRef, SnapshotRef
+from hetu_data.models import DailyRef, LibraryRef, SnapshotRef
 from hetu_data.store import DataStore
 
 
@@ -115,8 +115,13 @@ def _render_coverage(store, ref, targets):
 
 def render_library(store: DataStore) -> None:
     libraries = _library_choices(store)
-    if not libraries:
+    from hetu_data.daily_store import daily_state
+
+    has_daily = daily_state(store) is not None
+    if not libraries and not has_daily:
         return
+    daily_label = "按日数据"
+    choices = ([daily_label] if has_daily else []) + list(libraries)
     try:
         targets = {row["target_id"]: row for row in list_archive_targets(store)}
         earliest_target = min((date.fromisoformat(row["start"]) for row in targets.values()), default=None)
@@ -128,8 +133,8 @@ def render_library(store: DataStore) -> None:
     preferred = st.session_state.pop("library_suggested", None)
     if preferred in libraries:
         st.session_state["library_version"] = preferred
-    selected = st.selectbox("库发布版本", libraries, index=None, key="library_version",
-                            format_func=lambda key: _library_label(libraries, key))
+    selected = st.selectbox("库发布版本", choices, index=0 if has_daily else None, key="library_version",
+                            format_func=lambda key: key if key == daily_label else _library_label(libraries, key))
     with st.form("library_filter"):
         markets = st.multiselect("市场", ("SH", "SZ", "BJ"), key="library_markets")
         codes = st.text_input("证券代码（逗号分隔）", key="library_codes")
@@ -146,13 +151,20 @@ def render_library(store: DataStore) -> None:
         submitted = st.form_submit_button("查询日线库", key="library_query")
     selection = st.session_state.get("library_submitted_selection")
     result = None
+    reading = selected
     try:
         if submitted:
             if not selected or not codes.strip():
                 st.warning("请明确选择库版本及证券代码。")
             else:
+                if selected == daily_label:
+                    from hetu_data.daily_read import pin_daily
+
+                    source = pin_daily(store)
+                else:
+                    source = LibraryRef(selected, store.root)
                 result = query_library(
-                    store, LibraryRef(selected, store.root),
+                    store, source,
                     codes=tuple(dict.fromkeys(code.strip() for code in codes.split(",") if code.strip())),
                     markets=tuple(markets), start=start, end=end, columns=tuple(columns),
                     predicates=(
@@ -162,21 +174,40 @@ def render_library(store: DataStore) -> None:
                 )
                 selection = result["selection"]
                 st.session_state["library_submitted_selection"] = selection
+                st.session_state["library_page"] = 1
         if selection is not None:
-            ref = LibraryRef(selection["library_id"], Path(selection["root"]))
+            fixed_root = Path(selection["root"])
+            ref = (DailyRef(fixed_root, selection["root_id"], selection["sequence"]) if "root_id" in selection
+                   else LibraryRef(selection["library_id"], fixed_root))
+            reading = f"按日序号 {ref.sequence}" if isinstance(ref, DailyRef) else ref.library_id
+            options = dict(codes=tuple(selection["codes"]), markets=tuple(selection.get("markets", ())),
+                           start=date.fromisoformat(selection["start"]), end=date.fromisoformat(selection["end"]),
+                           columns=tuple(selection["columns"]), predicates=tuple(selection["predicates"]))
             if result is None:
-                result = query_library(
-                    store, ref, codes=tuple(selection["codes"]), markets=tuple(selection["markets"]),
-                    start=date.fromisoformat(selection["start"]), end=date.fromisoformat(selection["end"]),
-                    columns=tuple(selection["columns"]), predicates=tuple(selection["predicates"]),
-                )
-            st.caption(f"已提交：{ref.library_id} · {', '.join(selection['codes'])} · "
+                result = query_library(store, ref, **options)
+            st.caption(f"已提交：{reading} · {', '.join(selection['codes'])} · "
                        f"{selection['start']} 至 {selection['end']} · {result['status']}")
-            st.dataframe(result["bars"], hide_index=True, key="library_bars")
-            st.download_button("导出当前已提交筛选 CSV", result["bars"].to_csv(index=False).encode("utf-8-sig"),
-                               file_name=f"{ref.library_id}-daily.csv", mime="text/csv", key="library_csv")
+            shown = result["bars"]
+            if isinstance(ref, DailyRef):
+                page = st.session_state.get("library_page", 1)
+                size = 25
+                first, second = st.columns(2)
+                first.button("上一页", key="library_previous_page", disabled=page == 1,
+                             on_click=st.session_state.update, args=({"library_page": page - 1},))
+                second.button("下一页", key="library_next_page", disabled=page * size >= len(shown),
+                              on_click=st.session_state.update, args=({"library_page": page + 1},))
+                st.caption(f"第 {page} 页 · 共 {len(shown)} 条获准记录")
+                shown = shown.iloc[(page - 1) * size:page * size]
+            st.dataframe(shown, hide_index=True, key="library_bars")
+            export = result if isinstance(ref, LibraryRef) else query_library(store, ref, operation="download",
+                                                                                 **options)
+            if isinstance(ref, LibraryRef) or not export["bars"].empty:
+                st.download_button("导出当前已提交筛选 CSV", export["bars"].to_csv(index=False).encode("utf-8-sig"),
+                                   file_name=f"{reading}-daily.csv", mime="text/csv", key="library_csv")
+            elif not result["bars"].empty:
+                st.caption("当前记录没有可证的下载许可。")
             st.download_button("导出 Notebook 查询选择", json.dumps(selection, ensure_ascii=False).encode(),
-                               file_name=f"{ref.library_id}-selection.json", mime="application/json",
+                               file_name=f"{reading}-selection.json", mime="application/json",
                                key="library_notebook")
             with st.expander("来源与查询缺口"):
                 st.write(result["sources"])
@@ -191,13 +222,79 @@ def render_library(store: DataStore) -> None:
                 if result.get("prior_status_acceptances"):
                     st.write("原状态争议的接受决定", result["prior_status_acceptances"])
                 st.dataframe(result["gaps"], hide_index=True)
-            for limitation in result["auxiliary_limits"]:
+            for limitation in result.get("auxiliary_limits", ()):
                 st.warning(f"辅助表 {limitation['table']} 读取受限：{limitation['reason']}")
-            _render_coverage(store, ref, targets)
-        elif selected:
+            if isinstance(ref, LibraryRef):
+                _render_coverage(store, ref, targets)
+        elif selected and selected != daily_label:
             _render_coverage(store, LibraryRef(selected, store.root), targets)
-    except (ValueError, PermissionError, RuntimeError, OSError, KeyError) as error:
-        st.error(f"本地库读取受限：{error}。可重新选择其他获准的库或快照。")
+    except (ValueError, RuntimeError, OSError, KeyError, TypeError) as error:
+        st.error(f"库发布 {reading} 无法读取。{error}。可重新选择其他获准的库或快照。")
+
+
+def render_daily_inputs(store: DataStore) -> None:
+    from hetu_data.browse import BrowseSelection, _axes, browse_columns, browse_page
+    from hetu_data.daily_read import pin_daily
+    from hetu_data.daily_store import daily_state, listed_tables
+
+    if not daily_state(store):
+        return
+    source = pin_daily(store)
+    products = listed_tables(store, source.sequence)
+    tables = tuple(dict.fromkeys(item["table_name"] for item in products))
+    if not tables:
+        return
+    st.subheader("按日因子输入")
+    table = st.selectbox("输入表", tables, key="factor_browser_table")
+    available = browse_columns(table, source)
+    axes = _axes(table)
+    with st.form("daily_factor_browser"):
+        product = st.selectbox("产品", ("", *(item["product_id"] for item in products if item["table_name"] == table)),
+                               format_func=lambda key: key or "全部获准产品")
+        axis = st.selectbox("日期口径", axes, key=f"factor_browser_axis_{table}") if axes else ""
+        codes = st.text_input("证券代码（空格分隔）", key="factor_browser_codes")
+        dates = st.date_input("查询期间", value=(date.today(), date.today()), key="factor_browser_dates")
+        fields = st.multiselect("字段", available, default=list(available), key=f"factor_browser_fields_{table}")
+        sort = st.selectbox("排序字段", available, index=None, key=f"factor_browser_sort_{table}")
+        submitted = st.form_submit_button("查询按日输入", key="factor_browser_query_submit")
+    if submitted:
+        if len(dates) != 2:
+            st.warning("请选择完整的查询期间。")
+            return
+        st.session_state["daily_input_selection"] = BrowseSelection(
+            source, "factor_calculation", table, tuple(fields), tuple(dict.fromkeys(codes.replace(",", " ").split())),
+            *dates, axis=axis, sort=sort or "", product_id=product,
+        )
+        st.session_state["daily_input_page"] = 1
+    if not (selection := st.session_state.get("daily_input_selection")):
+        return
+    page = st.session_state["daily_input_page"]
+    try:
+        result = browse_page(store, selection, scopes=(), page=page, page_size=25)
+    except (ValueError, OSError, KeyError, PermissionError) as error:
+        st.warning(f"无法读取所选按日输入。{error}")
+        return
+    st.caption(f"按日序号 {selection.source.sequence} · {selection.table} · {selection.start} 至 {selection.end}")
+    st.caption(f"第 {page} 页 · 共 {result.total} 条获准记录")
+    if selection.table == "daily_bars":
+        coverage = result.coverage
+        expected = coverage["denominator"]
+        st.caption(f"实有 {coverage['actual']}，应有 {expected if expected is not None else '待证'}")
+        for code, day in sorted(coverage.get("latest", {}).items()):
+            st.caption(f"{code} · 最近有据日期 {day}")
+    first, second = st.columns(2)
+    first.button("上一页", key="daily_input_previous", disabled=page <= 1,
+                 on_click=st.session_state.update, args=({"daily_input_page": page - 1},))
+    second.button("下一页", key="daily_input_next", disabled=page * 25 >= result.total,
+                  on_click=st.session_state.update, args=({"daily_input_page": page + 1},))
+    for gap in result.gaps:
+        if gap["reason"] == "suspended":
+            st.caption(f"{gap['code']} · {gap['start']} · 已证停牌")
+    if not result.rows.empty:
+        st.dataframe(result.rows.loc[:, list(selection.columns)], hide_index=True)
+    if result.gaps:
+        with st.expander("查询缺口"):
+            st.json(result.gaps, expanded=False)
 
 
 def render_archive(store: DataStore, ref: SnapshotRef) -> None:

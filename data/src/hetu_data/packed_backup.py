@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import tarfile
 from collections import defaultdict
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -405,6 +406,71 @@ def _frozen_coverage(root, libraries, excluded):
     return metadata
 
 
+def _day_files(rows):
+    return {Path(row["path"]): row for row in rows
+            if len(Path(row["path"]).parts) == 4 and row["path"].startswith("days/")
+            and row["path"].endswith(".parquet")}
+
+
+def _previous_days(repository, identity, daily):
+    points = (repository / "points").glob("*/report.json")
+    latest = None
+    for path in points:
+        report = _read(_inside(repository, path.relative_to(repository)))
+        fixed = report.get("daily", {})
+        if fixed.get("root_id") != daily[0] or fixed["sequence"] > daily[1]:
+            continue
+        rank = fixed["sequence"], report["backed_up_at"]
+        if latest is None or rank > latest[0]:
+            latest = rank, path, report
+    if latest is None:
+        return {}
+    _, path, report = latest
+    inventory = _inside(repository, (path.parent / "files.jsonl").relative_to(repository))
+    if report["volume"] != identity or _sha256(inventory) != report["manifest_sha256"]:
+        raise SnapshotTamperedError("prior daily backup inventory changed")
+    return _day_files(_inventory(inventory))
+
+
+@contextmanager
+def _packed_day_reader(repository):
+    opened = None
+    with ExitStack() as stack:
+        def read(row):
+            nonlocal opened
+            if "source" in row:
+                return Path(row["source"])
+            path = _tar_path(repository, row["pack"])
+            if opened is None or opened.name != str(path):
+                stack.pop_all().close()
+                opened = stack.enter_context(tarfile.open(path))
+            member = opened.getmember(row["sha256"])
+            if not member.isfile() or member.size != row["size"]:
+                raise SnapshotTamperedError("packed daily object size changed")
+            with opened.extractfile(member) as stream:
+                body = stream.read()
+            if _digest(body) != row["sha256"]:
+                raise SnapshotTamperedError("packed daily object changed")
+            return io.BytesIO(body)
+
+        yield read
+
+
+def _reuse_daily_file(files, reused, read):
+    import pyarrow.parquet as pq
+
+    def match(relative, rows):
+        # Reuse the immutable object only when the actual projected records agree.
+        # Re-evaluating the projection also covers authorization changes across points.
+        candidate = files.get(relative)
+        if candidate is not None and pq.read_table(read(candidate)).to_pylist() == rows:
+            reused[relative] = candidate
+            return candidate["sha256"]
+        return None
+
+    return match
+
+
 def plan_packed_backup(
     store, repository: Path, *, output: Path, library_id: str | None = None, exclude_raw_originals: bool = False,
 ) -> Path:
@@ -413,8 +479,14 @@ def plan_packed_backup(
     output = Path(output).absolute()
     if output.exists() or output.is_relative_to(root) or output.is_relative_to(T7_ROOT):
         raise ValueError("use a new local plan file outside the data root and T7")
-    excluded, libraries, permissions = [], [], {}
+    from hetu_data.daily_store import daily_state
+
+    daily = None
+    plan_id = uuid4().hex
+    daily_projection = None
+    excluded, libraries, permissions, reused = [], [], {}, {}
     with worker_lock(root, reentrant=True):
+        daily = daily_state(store) if library_id is None else None
         selected = (
             [_inside(root, f"libraries/{LibraryRef(library_id, root).library_id}/manifest.json")]
             if library_id else sorted((root / "libraries").glob("*/manifest.json"))
@@ -425,7 +497,17 @@ def plan_packed_backup(
             if not path.parent.name.startswith(".")
         ]
         frozen = _frozen_metadata(root, excluded)
-    plan_id = uuid4().hex
+        if daily:
+            from hetu_data.daily_backup import snapshot_daily
+
+            daily_projection = _inside(root, f"updates/packed-backup-plans/{plan_id}-daily")
+            daily_projection.parent.mkdir(parents=True, exist_ok=True)
+            with _packed_day_reader(repository) as read:
+                reuse = _reuse_daily_file(_previous_days(repository, identity, daily), reused, read)
+                daily, included = snapshot_daily(store, daily_projection, include_originals=not exclude_raw_originals,
+                                                 reuse_day=reuse)
+            if not included:
+                excluded.append(dict(path="days", reason="no daily facts with backup permission"))
     inventory = output.with_name(output.name + ".jsonl")
     rows = {}
     checked_permissions, owners, snapshot_cache = {}, {}, {}
@@ -460,6 +542,20 @@ def plan_packed_backup(
         else:
             _check_backup_metadata(doc)
             _add_file(rows, rel, path)
+    if daily_projection is not None and included:
+        _merge_entries(rows, reused)
+        for path in sorted(daily_projection.rglob("*")):
+            if path.is_file():
+                _add_file(rows, path.relative_to(daily_projection), path)
+        for name in ("data-products.json", "data-entitlements.json"):
+            path = _inside(root, name)
+            if path.is_file():
+                document = _read(path)
+                if name == "data-entitlements.json":
+                    for grant in document.get("grants", ()):
+                        grant["allowed_operations"] = [op for op in grant.get("allowed_operations", ()) if op == "read"]
+                _check_backup_metadata(document)
+                rows[Path(name)] = _row(Path(name), body=_body(document))
     if rows:
         with worker_lock(root, reentrant=True):
             frozen.update(_frozen_coverage(root, libraries, excluded))
@@ -483,6 +579,8 @@ def plan_packed_backup(
             and rel.parts[2] in libraries for value in (json.loads(row["text"]),)
         ],
     )
+    if daily is not None:
+        plan["daily"] = {"root_id": daily[0], "sequence": daily[1]}
     with output.open("xb") as stream:
         stream.write(_body(plan))
     if rows:
@@ -624,6 +722,23 @@ def _validate_plan_permissions(plan):
             raise AccessDenied(f"backup permission scope changed: {pid}")
 
 
+def _release_daily_staging(frozen, point_id):
+    if frozen is None:
+        return
+    if frozen.is_dir():
+        shutil.rmtree(frozen)
+    for directory in frozen.parent.glob(f"{point_id}-run-*"):
+        suffix = directory.name.removeprefix(f"{point_id}-run-")
+        if (len(suffix) == 32 and all(ch in "0123456789abcdef" for ch in suffix)
+                and directory.is_dir() and not directory.is_symlink()):
+            shutil.rmtree(directory)
+
+
+def _remove_run_staging(path):
+    if path.is_dir():
+        shutil.rmtree(path)
+
+
 def execute_packed_backup(store, plan_path: Path) -> dict:
     plan_path = Path(plan_path).resolve()
     plan_bytes = plan_path.read_bytes()
@@ -650,12 +765,6 @@ def execute_packed_backup(store, plan_path: Path) -> dict:
             rows.append(row)
     if digest.hexdigest() != plan["inventory_sha256"]:
         raise SnapshotTamperedError("frozen backup inventory changed")
-    for row in rows:
-        if "source" in row:
-            source = Path(row["source"])
-            if not source.is_relative_to(store.root.resolve()) or source.resolve() != source:
-                raise AccessDenied(f"source outside the registered formal root: {source}")
-    _validate_plan_permissions(plan)
     _repository(repository, identity)
     device = T7_ROOT.stat().st_dev
     directory = T7_ROOT
@@ -666,16 +775,56 @@ def execute_packed_backup(store, plan_path: Path) -> dict:
     _repository_check(repository, device)
     for directory in ("packs", "staging", "points"):
         _inside(repository, directory).mkdir(exist_ok=True)
-    with worker_lock(repository):
+    with worker_lock(repository), ExitStack() as run_resources:
         point = _inside(repository, f"points/{plan['point']}")
+        frozen = (_inside(store.root.resolve(), f"updates/packed-backup-plans/{point_id}-daily")
+                  if "daily" in plan else None)
         if point.exists():
-            return verify_packed_backup(repository, plan["point"])
+            report = verify_packed_backup(repository, plan["point"])
+            _release_daily_staging(frozen, point_id)
+            return report
+        original_inventory = rows
+        staged = None
+        if "daily" in plan:
+            from hetu_data.daily_backup import project_for_execution
+
+            root = store.root.resolve()
+            staged = _inside(root, f"updates/packed-backup-plans/{point_id}-run-{uuid4().hex}")
+            run_resources.callback(_remove_run_staging, staged)
+            daily_files, reused = _day_files(original_inventory), {}
+            for row in original_inventory:
+                if "source" in row and Path(row["source"]).is_relative_to(frozen):
+                    if _sha256(Path(row["source"])) != row["sha256"]:
+                        raise SnapshotTamperedError("frozen daily recovery data changed")
+            with _packed_day_reader(repository) as read:
+                included = project_for_execution(
+                    store, frozen, staged, read_day=lambda relative: read(daily_files[relative]),
+                    reuse_day=_reuse_daily_file(daily_files, reused, read),
+                )
+            if not included:
+                raise AccessDenied("no current backup permission for the frozen daily release")
+            rows = [row for row in original_inventory if Path(row["path"]) not in daily_files and (
+                "source" not in row or not Path(row["source"]).is_relative_to(frozen)
+            )]
+            rows.extend(reused.values())
+            rows.extend(_row(path.relative_to(staged), source=path)
+                        for path in sorted(staged.rglob("*")) if path.is_file())
+            plan["file_count"] = len(rows)
+            plan["logical_bytes"] = sum(row["size"] for row in rows)
+        for row in rows:
+            if "source" in row:
+                source = Path(row["source"])
+                if not source.is_relative_to(store.root.resolve()) or source.resolve() != source:
+                    raise AccessDenied(f"source outside the registered formal root: {source}")
+        _validate_plan_permissions(plan)
         index = _inside(repository, "content.sqlite")
         with sqlite3.connect(index) as connection:
             _content_index(repository, connection)
             pending = {}
             for row in rows:
                 if not connection.execute("SELECT 1 FROM objects WHERE hash = ?", (row["sha256"],)).fetchone():
+                    if "pack" in row:
+                        raise SnapshotTamperedError("prior daily object missing from backup repository")
                     pending.setdefault(row["sha256"], row)
             payload = sum(row["size"] for row in pending.values())
             if shutil.disk_usage(repository).free < payload + 2048 * len(pending) + inventory.stat().st_size:
@@ -721,6 +870,8 @@ def execute_packed_backup(store, plan_path: Path) -> dict:
                 recoverable_windows=plan["recoverable_windows"],
                 ledger_raw_scope=plan["ledger_raw_scope"],
             )
+            if "daily" in plan:
+                report["daily"] = plan["daily"]
             repo_arg, point_arg = shlex.quote(str(repository)), shlex.quote(plan["point"])
             report["verify_command"] = f"hetu-data backup verify --repository {repo_arg} --point {point_arg}"
             report["restore_command"] = (
@@ -737,6 +888,7 @@ def execute_packed_backup(store, plan_path: Path) -> dict:
             ).encode())
             _repository(repository, identity)
             staging.rename(point)
+        _release_daily_staging(frozen, point_id)
     return report
 
 
@@ -918,6 +1070,12 @@ def restore_packed_backup(repository: Path, recovery_point: str, destination: Pa
                     if path.stat().st_size != row["size"] or _sha256(path) != row["sha256"]:
                         raise SnapshotTamperedError(f"restored bytes differ: {row['path']}")
         _relocate(destination, staging, report, (row for rows in by_pack.values() for row in rows))
+        if "daily" in report:
+            from hetu_data.daily_store import daily_state
+
+            fixed = daily_state(DataStore(staging, providers={}))
+            if fixed != (report["daily"]["root_id"], report["daily"]["sequence"]):
+                raise SnapshotTamperedError("restored daily identity or committed sequence mismatch")
         if destination.exists():
             raise FileExistsError(destination)
         staging.rename(destination)

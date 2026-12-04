@@ -22,11 +22,18 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 from hetu_data.archive import list_archive_targets, load_archive_coverage
 from hetu_data.library import read_known_closes, selected_snapshot_assets
-from hetu_data.models import LibraryRef
+from hetu_data.models import DailyRef, LibraryRef
 from hetu_data.utils import _truthy
 
 from hetu_quant.account_evidence import account_dispositions, execution_cutoff
 from hetu_quant.backtest_models import BacktestDefinition, backtest_definition_to_dict
+from hetu_quant.daily_research import (
+    DailyResearchInputs,
+    daily_id,
+    registered_daily_ref,
+    research_coverage,
+    research_table,
+)
 from hetu_quant.data import PURPOSE_TABLES, TABLE_SCHEMAS, AccessDenied, DataStore, action_query_covers
 from hetu_quant.models import CN_TZ_NAME, DataRequest, QualityReport, SnapshotRef
 
@@ -296,16 +303,28 @@ def _action_availability(available_at: pd.Series, signal_day: str) -> tuple[pd.S
 
 
 def _signal_action_inputs(
-    actions: pd.DataFrame, first_close: str, signal_day: str, *, knowledge_day: str | None = None,
+    actions: pd.DataFrame, first_close: str, signal_day: str, *, knowledge_day: str | None = None, codes=(),
 ) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
     """Choose terms known at the signal close and report unproved total returns."""
+    gaps = []
+    for gap in actions.attrs.get("action_reviews", ()):
+        code, point = gap.get("code"), gap.get("ex_date") or gap.get("date")
+        if code in codes and point and first_close < point <= signal_day:
+            refs = sorted({source["source_ref"] for source in gap.get("sources", ()) if source.get("source_ref")})
+            gaps.append(dict(
+                date=signal_day, code=code, scope="eligibility", field="corporate_action_terms",
+                action_type=None, action_date=point, missing_fields=[gap["reason"]],
+                required=[first_close, signal_day],
+                reason=f"total_return_action_terms_unproved: {point} {gap['reason']}",
+                source_refs=refs, source_ref=", ".join(refs),
+            ))
     if actions.empty or first_close >= signal_day:
-        return actions.iloc[:0], []
+        return actions.iloc[:0], gaps
     actions = actions.reset_index(drop=True)
     ex_dates = pd.to_datetime(actions["ex_date"].astype("string").str.strip(), format="%Y-%m-%d", errors="coerce")
     window_start, window_end = pd.Timestamp(first_close), pd.Timestamp(signal_day)
     known, late = _action_availability(actions["available_at"], knowledge_day or signal_day)
-    selected, gaps = [], []
+    selected = []
 
     def record_gap(group: pd.DataFrame, day: str | None, kind: str, field: str) -> None:
         if group.empty:
@@ -328,7 +347,15 @@ def _signal_action_inputs(
 
     in_window = ex_dates.gt(window_start) & ex_dates.le(window_end)
     events = actions.loc[in_window].assign(ex_date=ex_dates[in_window].dt.strftime("%Y-%m-%d"))
-    for (day, kind), group in events.groupby(["ex_date", "action_type"], sort=False, dropna=False):
+    identity = [field for field in ("event_id", "announcement_ref") if field in events]
+    if identity:
+        evidence = events[identity[0]].copy()
+        for column in identity[1:]:
+            evidence = evidence.fillna(events[column])
+        events = events.assign(_event_identity=evidence)
+    keys = ["ex_date", "action_type", *(["_event_identity"] if identity else [])]
+    for coordinates, group in events.groupby(keys, sort=False, dropna=False):
+        day, kind = coordinates[:2]
         field = _ACTION_RETURN_FIELDS.get(kind)
         if field is None:
             record_gap(group[~late.loc[group.index]], str(day), str(kind), "action_type")
@@ -342,13 +369,14 @@ def _signal_action_inputs(
             selected.append(versions.iloc[:1])
             continue
         record_gap(group, str(day), str(kind), field)
-    return (pd.concat(selected) if selected else events.iloc[:0]), gaps
+    rows = pd.concat(selected) if selected else events.iloc[:0]
+    return rows.drop(columns="_event_identity", errors="ignore"), gaps
 
 
 def _rebuild_universe(
     definition: BacktestDefinition,
     store: DataStore,
-    ref: SnapshotRef,
+    ref: SnapshotRef | DailyRef,
     manifest: Mapping[str, object],
     calendar: pd.DataFrame,
     signals: list[str],
@@ -598,8 +626,9 @@ def _rebuild_universe(
                 continue
             signal_actions = (actions_by_code.get(code, actions.iloc[:0]) if len(segments) == 1 else
                               _segment_rows(actions_by_code, segments, "ex_date", actions.iloc[:0]))
-            if len(signal_actions):
-                _, gaps = _signal_action_inputs(signal_actions, first, signal_day)
+            if len(signal_actions) or signal_actions.attrs.get("action_reviews"):
+                _, gaps = _signal_action_inputs(signal_actions, first, signal_day,
+                                                codes=tuple(key for key, _, _ in segments))
                 if gaps:
                     excluded.setdefault(code, set()).update(gap["reason"] for gap in gaps)
                     exclusion_rows.extend({field: gap[field] for field in _EXCLUSION_COLUMNS} for gap in gaps)
@@ -629,11 +658,24 @@ def prepare_backtest(
         raise FileExistsError(f"bundle_dir already exists: {bundle_dir}")
     warmup_months = int(definition.protocol["warmup_months"])
 
-    ref = SnapshotRef(snapshot_id=definition.snapshot_id, root=store.root)
+    daily = registered_daily_ref(store, definition.snapshot_id)
+    source_store = DataStore(daily.root) if daily and daily.root != store.root.resolve() else store
+    ref = daily or SnapshotRef(snapshot_id=definition.snapshot_id, root=store.root)
+    frequency = str(definition.protocol["rebalance"]["frequency"])
+    extra = ("terminal_disposals", "share_exchanges")
+    if daily:
+        load_start = _warmup_start(str(definition.start), warmup_months + 1)
+        store = DailyResearchInputs(source_store, daily, purpose, load_start, definition.end, definition.as_of,
+                                    mode=definition.mode, extra=extra)
+        end_boundary = (pd.Period(definition.end, freq="M" if frequency == "monthly" else "W-SUN")
+                        .end_time.date())
+        store.tables["calendar"] = research_table(
+            source_store, daily, "calendar", purpose, definition.as_of,
+            start=load_start, end=end_boundary, mode=definition.mode, calendar_market="",
+        )["rows"]
     manifest = store.load_manifest(ref)
     calendar = store.read_table(ref, "calendar")
-    signals = _signal_days(calendar, definition.start, definition.end,
-                           str(definition.protocol['rebalance']['frequency']))
+    signals = _signal_days(calendar, definition.start, definition.end, frequency)
     first_warmup = (
         _warmup_start(signals[0], warmup_months) if signals else definition.start
     )
@@ -646,8 +688,11 @@ def prepare_backtest(
         codes = tuple(sorted(set(bars0["code"].astype(str)))) if len(bars0) else ()
 
     limitations: list[str] = []
+    if daily:
+        limitations.extend(f"{table}: fixed daily reference lacks authorized proof"
+                           for table in PURPOSE_TABLES[purpose] if store.read_table(ref, table).empty)
     if not codes:
-        limitations.append("no_codes: snapshot has neither historical securities nor bars")
+        limitations.append("no_codes: historical securities and daily bars provide no authorized codes")
         report = QualityReport(
             can_run=False,
             allowed_uses=(),
@@ -674,10 +719,48 @@ def prepare_backtest(
     )
     limitations.extend(base.limitations)
 
-    universe_rows, excluded, exclusion_rows = _rebuild_universe(
-        definition, store, ref, manifest, calendar, signals, warmup_months,
-        qualification_delivery=qualification_delivery,
-    )
+    if daily:
+        universe_rows, excluded, exclusion_rows = [], {}, []
+        unrepresentable = set()
+        for signal in signals:
+            cutoff = min(definition.as_of, datetime.fromisoformat(_signal_cutoff(signal)))
+            inputs = DailyResearchInputs(
+                source_store, daily, purpose, _warmup_start(signal, warmup_months),
+                date.fromisoformat(signal), cutoff, mode=definition.mode,
+            )
+            period_end = (pd.Period(signal, freq="M" if frequency == "monthly" else "W-SUN").end_time.date())
+            inputs.tables["calendar"] = research_table(
+                source_store, daily, "calendar", purpose, cutoff,
+                start=_warmup_start(signal, warmup_months), end=period_end, mode=definition.mode, calendar_market="",
+            )["rows"]
+            rows, rejected, gaps = _rebuild_universe(
+                definition, inputs, ref, inputs.manifest, inputs.tables["calendar"], [signal], warmup_months,
+                qualification_delivery=qualification_delivery,
+            )
+            universe_rows.extend(rows)
+            exclusion_rows.extend(gaps)
+            for code, reasons in rejected.items():
+                excluded.setdefault(code, set()).update(reasons)
+            if rows:
+                # The legacy engine bundle has one value per coordinate. Refuse to freeze it
+                # if a later correction would change inputs available to an earlier signal.
+                for table in ("daily_bars", "market_cap", "corporate_actions"):
+                    clock = "ex_date" if table == "corporate_actions" else "date"
+                    first = str(_warmup_start(signal, warmup_months))
+                    current = store.tables[table]
+                    window = current[current[clock].astype(str).between(first, signal)]
+                    earlier = inputs.tables[table]
+                    if window.to_json(orient="records") != earlier.to_json(orient="records"):
+                        unrepresentable.add(table)
+        limitations.extend(f"{table}: signal-time version differs from the engine bundle" for table in sorted(
+            unrepresentable
+        ))
+    else:
+        unrepresentable = set()
+        universe_rows, excluded, exclusion_rows = _rebuild_universe(
+            definition, store, ref, manifest, calendar, signals, warmup_months,
+            qualification_delivery=qualification_delivery,
+        )
     action_gaps = [row for row in exclusion_rows if row["field"] in ("corporate_action_terms", "code_continuity")]
     limitations.extend(f"{row['date']} {row['code']}: {row['reason']}" for row in action_gaps)
     account_events = {
@@ -712,7 +795,8 @@ def prepare_backtest(
     if not universe_rows:
         limitations.append("empty_historical_universe: 无任何证券通过历史时点与覆盖核验")
     report = QualityReport(
-        can_run=(base.can_run and bool(signals) and bool(universe_rows) and not action_gaps and not exit_gaps
+        can_run=(base.can_run and bool(signals) and bool(universe_rows) and not unrepresentable
+                 and not action_gaps and not exit_gaps
                  and not conflicts and not any(gap.get("blocks_start") for gap in exchange_gaps)),
         allowed_uses=base.allowed_uses,
         eligible_ids=eligible_ids,
@@ -729,7 +813,7 @@ def prepare_backtest(
 def _write_bundle(
     definition: BacktestDefinition,
     store: DataStore,
-    ref: SnapshotRef,
+    ref: SnapshotRef | DailyRef,
     purpose: str,
     bundle_dir: Path,
     report: QualityReport,
@@ -741,9 +825,12 @@ def _write_bundle(
 ) -> None:
     bundle_dir.mkdir(parents=True)
     _write_json(bundle_dir / "definition.json", backtest_definition_to_dict(definition))
+    reference = {"snapshot_id": daily_id(ref) if isinstance(ref, DailyRef) else ref.snapshot_id}
+    if isinstance(ref, DailyRef):
+        reference["daily_ref"] = dict(root=str(ref.root), root_id=ref.root_id, sequence=ref.sequence)
     qualification = {
         "purpose": purpose,
-        "snapshot_id": ref.snapshot_id,
+        **reference,
         "can_run": report.can_run,
         "allowed_uses": list(report.allowed_uses),
         "eligible_ids": list(report.eligible_ids),
@@ -758,7 +845,7 @@ def _write_bundle(
     )
     _write_json(
         bundle_dir / "sources.json",
-        {"snapshot_id": ref.snapshot_id, "purpose": purpose},
+        {**reference, "purpose": purpose},
     )
     # 事实表副本是引擎执行的输入包；资格不通过时不复制整表
     if not report.can_run:
@@ -882,9 +969,18 @@ def _purpose_allowed(owner, manifest, table, product_id, purpose):
     return bool(sources and uses) and all(isinstance(scope, list) and purpose in scope for scope in uses)
 
 
-def _signal_table(store, source, table, *, purpose=_SIGNAL_USE):
+def _signal_table(store, source, table, *, purpose=_SIGNAL_USE, cutoff=None, end=None):
     """Return facts only from registered assets with an explicit grant for this use."""
     frames, denied, entries = [], [], []
+    if isinstance(source, DailyRef):
+        result = research_table(store, source, table, purpose, cutoff, end=end,
+                                calendar_market="" if table == "calendar" else None)
+        frame = result["rows"].assign(evidence_root=str(source.root), snapshot_id=daily_id(source))
+        denied = sorted({str(gap["product_id"]) for gap in result["gaps"]
+                         if gap["reason"] == "restricted" and gap.get("product_id")})
+        if table == "corporate_actions":
+            entries = [(store, source, {}, item) for item in research_coverage(store, source, table, purpose, cutoff)]
+        return frame, denied, entries
     for owner, ref, manifest in selected_snapshot_assets(store, source, table):
         available = [row for row in manifest["table_files"] if row["table"] == table]
         if not available:
@@ -925,6 +1021,13 @@ def _public_at(value, cutoff):
 
 
 def _signal_calendar(store, source, cutoff):
+    if isinstance(source, DailyRef):
+        from hetu_data.daily_read import read_daily_facts
+
+        return read_daily_facts(
+            store, source, "calendar", codes=(), start=date.min, end=date.max, as_of=cutoff,
+            columns=("date", "is_trading_day", "product_id"), purpose=_SIGNAL_USE, calendar_market="",
+        )["rows"]
     calendar, _, entries = _signal_table(store, source, "calendar")
     public = {}
     for owner, ref, manifest, entry in entries:
@@ -941,7 +1044,11 @@ def _signal_calendar(store, source, cutoff):
 def _scope_objects(store, source, start, end, cutoff, qualification_delivery=None):
     from hetu_quant.data_research import _read_delivery_file
 
-    if isinstance(source, SnapshotRef):
+    if isinstance(source, DailyRef):
+        purpose = getattr(store, "purpose", _SIGNAL_USE)
+        owner = getattr(store, "store", store)
+        candidates = research_coverage(owner, source, "historical_securities", purpose, cutoff)
+    elif isinstance(source, SnapshotRef):
         manifest = store.load_manifest(source)
         directory = (Path(qualification_delivery) if qualification_delivery is not None else
                      store.root / manifest.get("qualification_delivery", "research/phase2-lowvol/qualification"))
@@ -971,7 +1078,8 @@ def _scope_objects(store, source, start, end, cutoff, qualification_delivery=Non
             objects = req.get("objects", [])
             if _original_roster_matches(path, objects):
                 matched.append((ref, objects))
-    return matched[0] if len(matched) == 1 else (None, [])
+    unique = {json.dumps([ref, objects], sort_keys=True): (ref, objects) for ref, objects in matched}
+    return next(iter(unique.values())) if len(unique) == 1 else (None, [])
 
 
 
@@ -1103,7 +1211,7 @@ def _action_coverage(entries, code, first, last):
 
 
 def read_low_volatility_inputs(
-    store: DataStore, source: SnapshotRef | LibraryRef, *, signal_date: date,
+    store: DataStore, source: SnapshotRef | LibraryRef | DailyRef, *, signal_date: date,
 ) -> SignalInputs:
     """Prepare the frozen monthly signal using only facts admissible by its close."""
     day = signal_date.isoformat()
@@ -1136,7 +1244,7 @@ def read_low_volatility_inputs(
         return inputs
     frames, action_entries = {}, []
     for table in ("historical_securities", "knowledge_evidence", "security_status", "corporate_actions", "market_cap"):
-        frames[table], denied, entries = _signal_table(store, source, table)
+        frames[table], denied, entries = _signal_table(store, source, table, cutoff=cutoff, end=signal_date)
         if table == "corporate_actions":
             action_entries = entries
         if denied:
@@ -1149,7 +1257,8 @@ def read_low_volatility_inputs(
     inputs.identities = pd.DataFrame(identities)
     if not active:
         return inputs
-    for owner, ref, manifest in selected_snapshot_assets(store, source, "daily_bars"):
+    assets = () if isinstance(source, DailyRef) else selected_snapshot_assets(store, source, "daily_bars")
+    for owner, ref, manifest in assets:
         for entry in manifest["table_files"]:
             if entry["table"] == "daily_bars" and not _purpose_allowed(
                 owner, manifest, "daily_bars", entry["product_id"], _SIGNAL_USE
@@ -1161,7 +1270,7 @@ def read_low_volatility_inputs(
     codes = tuple(sorted({segment["code"] for chain in windows.values() for segment in chain}))
     try:
         closes, missing = read_known_closes(store, source, codes=codes, start=date.fromisoformat(start),
-                                           end=signal_date, at=cutoff)
+                                           end=signal_date, at=cutoff, purpose=_SIGNAL_USE)
     except AccessDenied as error:
         gap("daily_bars", f"所需日线或公开版本证据未获许可。{error}")
         return inputs
@@ -1178,12 +1287,12 @@ def read_low_volatility_inputs(
             scoped_actions = actions[actions.code.eq(own_code)]
             dates = pd.to_datetime(scoped_actions.ex_date, format="%Y-%m-%d", errors="coerce")
             scoped_actions = scoped_actions[dates.isna() | dates.between(first, last)]
-            own, errors = _signal_action_inputs(scoped_actions, start, day)
+            own, errors = _signal_action_inputs(scoped_actions, start, day, codes=(own_code,))
             action_rows.append(own.assign(target_code=code))
             inputs.gaps.extend({**error, "target_code": code, "blocking": True} for error in errors)
             if not _action_coverage(action_entries, own_code, first, last):
                 gap("corporate_actions", "实施日查询覆盖未证，无法核实总收益", own_code,
-                    refs=[r.snapshot_id for _, r, _, _ in action_entries])
+                    refs=[daily_id(r) if isinstance(r, DailyRef) else r.snapshot_id for _, r, _, _ in action_entries])
                 inputs.gaps[-1]["target_code"] = code
             required = {point for point in ends if first <= point <= last} | set(own.ex_date.astype(str))
             scoped_closes = closes[closes.code.eq(own_code) & closes.date.between(first, last)]

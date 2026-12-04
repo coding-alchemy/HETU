@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+from hetu_data.daily_read import pin_daily
+from hetu_data.daily_store import daily_state
 from hetu_data.library import list_libraries
 from hetu_data.models import LibraryRef
 
@@ -22,7 +24,9 @@ from hetu_quant.models import ResultRef, SnapshotRef
 
 
 def _source_choices(store):
+    daily = {"按日数据": pin_daily(store)} if daily_state(store) else {}
     return {
+        **daily,
         **{sid: SnapshotRef(sid, store.root) for sid, _ in store._published_manifests()},
         **{row["library_id"]: LibraryRef(row["library_id"], store.root) for row in list_libraries(store)},
     }
@@ -56,11 +60,15 @@ def render_after_close_form(store: DataStore, output_root: Path) -> None:
         render_after_close_result(ExperimentStore(output_root).get_result(current), show_follow_up=False)
 
 
-def _table(rows, *, key, columns=None):
+def _table(rows, *, key, columns=None, show_restrictions=False):
     if rows:
         frame = pd.DataFrame(rows)
         if columns:
             frame = frame.reindex(columns=columns)
+        if show_restrictions:
+            restricted = [set(row.get("restricted_fields", ())) for row in rows]
+            for field in set().union(*restricted).intersection(frame.columns):
+                frame[field] = frame[field].astype("string").mask([field in fields for fields in restricted], "受限")
         percentages = {
             name: st.column_config.NumberColumn(label, format="percent")
             for name, label in {"target_weight": "目标权重", "prior_weight": "上期权重",
@@ -104,20 +112,31 @@ def render_after_close_result(ref: ResultRef, *, show_follow_up=True) -> None:
     if products := sorted({row["product_id"] for row in sources["assets"]}):
         st.markdown(f"来源产品 {'、'.join(products)}")
     pool = coverage["pool_size"] if coverage["pool_size"] is not None else "未知"
-    st.markdown(f"请求日实到 {coverage['count']} 只 · 独立原池分母 {pool}")
+    count = "待证" if coverage["count"] is None else f"{coverage['count']} 只"
+    st.markdown(f"请求日实到 {count} · 独立原池分母 {pool}")
     if coverage["codes"]:
         st.markdown(f"实到名单 {'、'.join(coverage['codes'])}")
     if coverage["suspended"]:
         st.markdown(f"有证暂停 {'、'.join(coverage['suspended'])}")
     if coverage["unresolved"]:
         st.markdown(f"行情或状态待证 {'、'.join(coverage['unresolved'])}")
+    if coverage.get("status_limited"):
+        st.markdown("部分证券的行情或状态许可待证。")
 
     st.subheader("原价与成交观察")
     st.markdown("原价口径 · 连续日变化 · 20 日成交额中位数 · 60 日原价波动率（年化）")
+    if limit := value.get("observation_source_limit"):
+        st.warning(limit)
     _table(value["observations"], key="after_close_observations", columns=[
         "code", "date", "open_raw", "high_raw", "low_raw", "close_raw", "volume_shares", "amount_cny",
         "raw_change", "amount_median_20d", "raw_volatility_60d", "revised_published_at", "version_note",
-    ])
+    ], show_restrictions=True)
+    for row in value["observations"]:
+        if restricted := row.get("restricted_fields"):
+            st.caption(f"{row.get('code') or '证券受限'} · {row.get('date') or '日期受限'} · "
+                       f"当前许可受限字段 {'、'.join(restricted)}")
+            if note := row.get("observation_limit"):
+                st.caption(note)
     _table(value["observation_gaps"], key="after_close_observation_gaps")
     if value["actual_cutoff"] != value["trade_date"]:
         st.markdown(f"请求日行情未到，当前观察保留原截止日 {value['actual_cutoff'] or '未知'}。")
@@ -164,6 +183,8 @@ def _render_follow_up(ref, value):
     st.subheader("修订与后续证据")
     if original := value["revision_of"]:
         st.markdown(f"本发布为修订 · 原发布 {original}")
+        if limit := value.get("revision_source_limit"):
+            st.warning(limit)
         _table([{**row, "before": str(row["before"]) if row["before"] is not None else None,
                  "after": str(row["after"]) if row["after"] is not None else None}
                 for row in value.get("revision_changes", [])], key="after_close_revision_fields")

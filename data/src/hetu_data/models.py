@@ -111,6 +111,18 @@ class LibraryRef:
 
 
 @dataclass(frozen=True)
+class DailyRef:
+    root: Path
+    root_id: str
+    sequence: int
+
+    def __post_init__(self) -> None:
+        if not self.root_id or type(self.sequence) is not int or self.sequence < 0:
+            _fail("invalid daily root identity or sequence")
+        object.__setattr__(self, "root", Path(self.root))
+
+
+@dataclass(frozen=True)
 class DataRequest:
     product_ids: tuple[str, ...]
     codes: tuple[str, ...]

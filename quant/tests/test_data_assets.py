@@ -509,6 +509,8 @@ def test_action_increment_uses_proven_query_span_not_generic_coverage(tmp_path: 
     old = store.prepare(_actions_request(date(2024, 1, 1), date(2024, 12, 31)))
     path = store.root / "snapshots" / old.snapshot_id / "manifest.json"
     manifest = json.loads(path.read_text())
+    old_query = manifest["table_files"][0]["query_coverage"][0]
+    assert datetime.fromisoformat(old_query["obtained_at"]).tzinfo is not None
     # 仅模拟已存历史形状：原件/真实查询证明不变，通用跨度比实际证明宽。
     manifest["table_files"][0]["coverage"] = ["2024-01-01", "2025-12-31"]
     manifest["table_files"][0].pop("query_basis", None)
@@ -519,8 +521,14 @@ def test_action_increment_uses_proven_query_span_not_generic_coverage(tmp_path: 
         (date(2025, 1, 1), date(2025, 12, 31)),
     ]
     assert len(store.read_table(ref, "corporate_actions")) == 2
-    entry = store.load_manifest(ref)["table_files"][0]
+    updated = store.load_manifest(ref)
+    entry = updated["table_files"][0]
     assert action_query_covers(entry, "2024-01-01", "2025-12-31")
+    new_query = updated["items"][0]["raw_files"][0]["query_evidence"][0]
+    first, second = entry["query_coverage"]
+    assert first == old_query
+    assert second["obtained_at"] == new_query["obtained_at"]
+    assert datetime.fromisoformat(second["obtained_at"]).tzinfo is not None
     reopened = DataStore(store.root, config_path=tmp_path / "products.json",
                          providers={"fake": provider})
     assert reopened.prepare(_actions_request(date(2024, 1, 1), date(2025, 12, 31))) == ref

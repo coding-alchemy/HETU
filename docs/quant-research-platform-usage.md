@@ -31,6 +31,28 @@ quant/.venv/bin/python -m pip install -e './quant[dev]'
 
 本机正式日线根为 `/Users/nan/data/hetu/a-share/daily/`。现行固定库为 `lib-d2ee48254d284873a09d0ac315ec8ccf`，初始化目标选 `daily-initial-20061101-20261013`，首次追补选 `daily-market-increment-20261014-20261116`。既有下载选择仍可固定读取旧库。覆盖和来源限制见[现行交接](../specs/2026-11-07-quant-research-platform-implementation.md#1-现行交付与适用范围)。现有研究根、旧单快照及结果入口见[正式库交付](../specs/2026-11-07-quant-research-platform-implementation.md#34-正式根迁移与资产保护)。
 
+### 2.1 在独立目录试用按日数据
+
+```bash
+hetu-data init-daily --root /path/to/new-isolated-root
+hetu-data query --root /path/to/new-isolated-root --codes SYNTH.SH \
+  --start 2024-01-31 --end 2024-01-31 --columns code,date,close_raw --output /path/to/quotes.csv
+```
+
+初始化只适用于没有快照、固定库和日文件的目标根。使用原导入／准备入口将有许可的合成输入发布到该根。在网页选择「按日数据」并提交查询时，系统固定根身份和提交序号。查询、翻页和 Notebook 重开沿用该序号，交付时重新核对权限。CSV 需要另外获得下载许可。正式目录中的旧编号依旧可用。
+
+Python 查询的 `sources` 可提供序号和行坐标。需要核对完整本地原件时，用 `hetu_data.daily_read.read_daily_original` 传入原固定引用、表名、行坐标及用途。完整原件需有单独的查看许可，限定字段的查表权限只覆盖相应投影。隔离根的 T7 恢复已验证允许备份的完整本地原件可以在原根不可用时读回。
+
+隔离的 `worker --scheduled` 读取目标根 `maintenance-contracts.json` 的 `collection_windows`，只有明确启用且有合同、适用日历和请求授权时才送入既有队列。`worker --scheduled --once` 作一次到期检查并处理获准队列。现行正式根沿用原手动维护命令和许可。窗口及验收范围见[按日存储实现](../specs/2026-12-01-quant-daily-storage-implementation.md)。
+
+隔离演练可用 `migrate-daily-snapshot --root <新根> --source <旧根> --snapshot <旧编号>` 或
+`migrate-daily-library --root <新根> --source <旧根> --library <旧编号>` 保留旧引用。回看时通过新根打开原编号，
+按原公开截止核对值及原件。切换演练使用独立控制目录，由 `daily-cutover register --control <控制目录> --legacy <旧根>`
+登记旧根；`daily-cutover activate --control <控制目录> --daily <新根> --fallback <回退根>` 使用两个已初始化的隔离日库。
+之后读写入口指向控制目录。回退用 `daily-cutover rollback --control <控制目录>`，回放按已提交回执核对，
+遇到权限缺口时活动根保留只读，先查明缺口再接续。正式根启用和回退权限须另行核对。
+
+
 ## 3. 启动网页
 
 ```bash

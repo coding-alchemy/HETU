@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import json
 import zipfile
+from copy import deepcopy
+from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pandas as pd
 
@@ -29,6 +32,205 @@ def _cards_markdown(cards: pd.DataFrame) -> str:
     return "\n".join(lines)
 
 
+_EXPORT_DENIAL = "该盘后结果含未获导出许可的输入"
+
+
+def _daily_download_scopes(release, ranking):
+    from hetu_quant.backtest_data import SIGNAL_LOOKBACK_MONTHS, _warmup_start
+    from hetu_quant.data import PURPOSE_TABLES
+
+    day = release["trade_date"]
+    identities = release.get("identity_evidence", ())
+    if release.get("signal_date") or identities:
+        cutoff = datetime.fromisoformat(release["cutoff"])
+        codes = {row["code"] for row in identities}
+        start = str(_warmup_start(day, SIGNAL_LOOKBACK_MONTHS))
+        yield "calendar", "low_volatility_preparation", start, day, (), None, cutoff
+        if codes:
+            for table in ("daily_bars", "historical_securities", "corporate_actions", "security_status", "market_cap",
+                          "knowledge_evidence"):
+                yield table, "low_volatility_preparation", day if table == "market_cap" else start, day, codes, (
+                    None), cutoff
+    if ranking:
+        purpose = release["rankings"]["purpose"]
+        cutoff = datetime.fromisoformat(release["rankings"]["as_of"])
+        years = ranking["parameters"]["calendar_boundaries"]["background_years"]
+        start = str((pd.Timestamp(day) - pd.DateOffset(years=int(years), days=15)).date())
+        products = {item["product_id"] for item in ranking["sources"]}
+        for table in (*PURPOSE_TABLES[purpose], "corporate_actions", "theme_library", "financial_reports"):
+            yield table, purpose, start, day, (), products, cutoff
+
+
+def _require_daily_observation_download(release):
+    from hetu_quant.after_close import _reopen_coverage_and_identity, _reopen_daily_observations
+
+    projection = deepcopy(release)
+    _reopen_daily_observations(projection, operation="download")
+    _reopen_coverage_and_identity(projection, operation="download")
+    if (any(row.get("restricted_fields") for row in projection["observations"])
+            or any(gap.get("source_limit") for gap in projection["observation_gaps"])
+            or projection["coverage"] != release["coverage"]):
+        raise PermissionError(_EXPORT_DENIAL)
+    for original, visible in zip(release["identity_evidence"], projection["identity_evidence"], strict=False):
+        if any(visible.get(field) != value for field, value in original.items() if value not in (None, "")):
+            raise PermissionError(_EXPORT_DENIAL)
+    if len(projection["identity_evidence"]) != len(release["identity_evidence"]):
+        raise PermissionError(_EXPORT_DENIAL)
+
+
+def _require_daily_download(store, fixed, release, ranking):
+    from hetu_data.daily_read import _known_at, _within, permitted_fields, validate_ref
+    from hetu_data.daily_store import scan_rows
+
+    validate_ref(store, fixed)
+    store = store.current_daily_permissions()
+    _require_daily_observation_download(release)
+    used = bool(release["observations"] or release["coverage"]["suspended"]
+                or any(gap.get("sources") for gap in release["observation_gaps"]))
+    for table, purpose, start, end, codes, products, cutoff in _daily_download_scopes(release, ranking):
+        # Registration keys carry the object and its business coordinate separately from the disclosure clock.
+        registered = table == "knowledge_evidence"
+        scope = {} if registered else {"start": start, "end": end, "codes": tuple(sorted(codes))}
+        for row in scan_rows(store, fixed.sequence, table, **scope):
+            values = row["values"]
+            if products is not None and values["product_id"] not in products:
+                continue
+            if registered:
+                key = str(values.get("record_key", "")).split("|")
+                if codes and key[0] not in codes:
+                    continue
+                if len(key) > 1 and not start <= key[1] <= end:
+                    continue
+            elif not _within(row, None, start, end):
+                continue
+            if not _known_at(row, cutoff):
+                continue
+            authority = row.get("authority") or {}
+            if "allowed_uses" in authority and purpose not in authority["allowed_uses"]:
+                continue
+            required = {field for field, value in values.items() if value is not None}
+            if required:
+                used = True
+                if not required <= (
+                    permitted_fields(store, row, purpose, "read") & permitted_fields(store, row, purpose, "download")
+                ):
+                    raise PermissionError(_EXPORT_DENIAL)
+    if not used:
+        raise PermissionError(_EXPORT_DENIAL)
+
+
+def _legacy_bar_download_fields(release, asset, ranking):
+    # Observations, their history and conflicts are checked by reopening the fixed
+    # inputs with their own field grants. An observation can combine several bars.
+    fields = {"code", "date", "product_id"}
+    if release.get("close_evidence") or release.get("signal_date"):
+        fields.update(("close_raw", "source_ref"))
+    if (ranking and ranking["snapshot_id"] == asset["snapshot_id"]
+            and any(item["product_id"] == asset["product_id"] for item in ranking["sources"])):
+        # Historical ranking packages do not record whether the stored price-return
+        # series or the raw-close reconstruction supplied each ranked stock.
+        fields.update(("close_raw", "close_price_return", "amount_cny", "source_ref"))
+    return fields
+
+
+def _require_source_download(release, ranking):
+    from hetu_data.models import DailyRef
+    from hetu_data.store import TABLE_SCHEMAS
+
+    from hetu_quant.backtest_data import _permission_sources
+    from hetu_quant.data import DataStore
+    from hetu_quant.models import SnapshotRef
+
+    source = release["source"]
+    root = Path(source["root"])
+    if not root.is_dir():
+        raise PermissionError(_EXPORT_DENIAL)
+    if source["kind"] == "daily":
+        fixed = DailyRef(root, source["root_id"], source["sequence"])
+        return _require_daily_download(DataStore(root), fixed, release, ranking)
+    if not source.get("assets"):
+        raise PermissionError(_EXPORT_DENIAL)
+    for asset in source["assets"]:
+        owner_path = Path(asset["root"])
+        if not owner_path.is_dir():
+            raise PermissionError(_EXPORT_DENIAL)
+        owner = DataStore(owner_path)
+        fixed = SnapshotRef(asset["snapshot_id"], owner_path)
+        product = asset["product_id"]
+        metadata, permission = _permission_sources(owner, owner.load_manifest(fixed), asset["table"], product)
+        declarations = [owner.product(product).get("permission") or {}, permission, *metadata]
+        if (owner.product(product).get("fee_class") == "paid"
+                and not any(item.get("allow_export") is True or "download" in item.get("allowed_operations", ())
+                            for item in declarations)):
+            raise PermissionError(_EXPORT_DENIAL)
+        fields = (_legacy_bar_download_fields(release, asset, ranking) if asset["table"] == "daily_bars"
+                  else set(TABLE_SCHEMAS[asset["table"]]["columns"]))
+        if any(item.get("allow_export") is False
+               or ("allowed_fields" in item and not fields <= set(item["allowed_fields"]))
+               or ("allowed_operations" in item and "download" not in item["allowed_operations"])
+               for item in declarations):
+            raise PermissionError(_EXPORT_DENIAL)
+
+
+def _nested_ranking(root, release):
+    if not (relative := release["rankings"].get("relative")):
+        return None, None
+    result_dir = root / "results" / release["result_id"]
+    directory = (result_dir / relative).resolve()
+    if not directory.is_relative_to(result_dir.resolve()):
+        raise ValueError("invalid nested ranking path")
+    definition = json.loads((directory / "result.json").read_text(encoding="utf-8"))
+    if (definition["result_id"] != release["rankings"]["result_id"]
+            or definition["sources"] != release["rankings"]["sources"]):
+        raise ValueError("nested ranking does not belong to this publication")
+    return directory, definition
+
+
+def require_after_close_download(result):
+    from hetu_quant.after_close import _frozen_after_close, _reopen_legacy_observations, read_after_close
+
+    frozen = _frozen_after_close(result)
+    queue = [frozen]
+    checked = set()
+    while queue:
+        release = queue.pop()
+        identifier = release["result_id"]
+        if identifier in checked:
+            continue
+        checked.add(identifier)
+        _, ranking = _nested_ranking(result.root, release)
+        _require_source_download(release, ranking)
+        if release is not frozen and release["source"]["kind"] != "daily":
+            _reopen_legacy_observations(release)
+            _require_visible_observations(release)
+        for dependency in (release.get("revision_of"), (release.get("previous") or {}).get("result_id")):
+            if dependency:
+                queue.append(_frozen_after_close(ResultRef(dependency, result.root, "limited")))
+
+    display = read_after_close(result)
+    _require_visible_observations(display)
+    return display
+
+
+def _require_visible_observations(display):
+    if any(row.get("restricted_fields") for row in display["observations"]) or any(
+        gap.get("source_limit") for gap in display["observation_gaps"]
+    ) or any("受限" in (row["before"], row["after"]) for row in display.get("revision_changes", ())):
+        raise PermissionError(_EXPORT_DENIAL)
+
+
+def after_close_export_manifest(result):
+    display = require_after_close_download(result)
+    display["export_allowed"] = True
+    return display
+
+
+def deferred_result_download(result):
+    """Re-authorize and build the selected ZIP at the actual download request."""
+    with TemporaryDirectory(prefix="hetu-export-") as directory:
+        return export_result(result, Path(directory)).read_bytes()
+
+
 def export_result(result: ResultRef, destination: Path) -> Path:
     """把 ``results/<result_id>/`` 的已发布产物导出为 ZIP，返回 ZIP 路径。
 
@@ -47,17 +249,18 @@ def export_result(result: ResultRef, destination: Path) -> Path:
     )
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     if manifest.get("kind") == "after_close":
-        if not manifest.get("export_allowed"):
-            raise PermissionError("该盘后结果含未获导出许可的输入")
+        manifest = after_close_export_manifest(result)
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.write(manifest_path, "result.json")
-            relative = manifest["rankings"].get("relative")
-            if relative:
-                source = (result_dir / relative).resolve()
-                if not source.is_relative_to(result_dir.resolve()):
-                    raise ValueError("invalid nested ranking path")
-                for path in sorted(source.glob("*.parquet")):
-                    archive.writestr(f"ranking/{path.stem}.csv", pd.read_parquet(path).to_csv(index=False))
+            archive.writestr("result.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+            source, definition = _nested_ranking(result.root, manifest)
+            if source:
+                for name in sorted(definition["tables"]):
+                    if not name.isidentifier():
+                        raise ValueError("invalid nested ranking table")
+                    path = source / f"{name}.parquet"
+                    if path.is_symlink():
+                        raise ValueError("invalid nested ranking table path")
+                    archive.writestr(f"ranking/{name}.csv", pd.read_parquet(path).to_csv(index=False))
         return zip_path
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(

@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+from hetu_data.models import DailyRef
 
 from hetu_quant.data import (
     AccessDenied,
@@ -296,7 +297,7 @@ def _price_frame(frame: pd.DataFrame, close_col: str) -> pd.DataFrame:
 
 def run_ranking(
     definition: RankingDefinition,
-    data: SnapshotRef,
+    data: SnapshotRef | DailyRef,
     output_root: Path,
     *,
     as_of_boundary: bool = False,
@@ -304,10 +305,14 @@ def run_ranking(
     """执行一次两榜研究并发布结构化结果到 ``results/<result_id>/``。"""
     if definition.mode != "free":
         raise AccessDenied("paid mode is not enabled (paid)")
-    if definition.snapshot_id != data.snapshot_id:
+    from hetu_quant.daily_research import DailyResearchInputs, daily_id
+
+    daily = isinstance(data, DailyRef)
+    source_id = daily_id(data) if daily else data.snapshot_id
+    if definition.snapshot_id != source_id:
         raise ValueError(
             f"snapshot mismatch: definition {definition.snapshot_id}"
-            f" vs data {data.snapshot_id}"
+            f" vs data {source_id}"
         )
     output_root = Path(output_root)
     store = DataStore(data.root)
@@ -325,6 +330,19 @@ def run_ranking(
     boundaries = parameters["calendar_boundaries"]
     benchmark_cfg = parameters["benchmark"]
     purpose = str(parameters.get("purpose", "ranking_current"))
+    if daily:
+        from hetu_quant.data import PURPOSE_TABLES
+
+        begin = (pd.Timestamp(definition.cutoff) - pd.DateOffset(years=int(boundaries["background_years"]))
+                 - pd.Timedelta(days=15)).date()
+        store = DailyResearchInputs(
+            store, data, purpose, begin, definition.cutoff, definition.as_of,
+            extra=("corporate_actions", "theme_library", "financial_reports"),
+        )
+        missing = [table for table in PURPOSE_TABLES[purpose] if store.tables[table].empty]
+        if missing:
+            raise ValueError("榜单固定日库缺获准输入：" + "、".join(missing))
+        as_of_boundary = True
     per_board = int(ranking_cfg["boards_per_kind"])
     per_stock = int(ranking_cfg["stocks_per_board"])
     max_seats = int(ranking_cfg["max_seats"])
@@ -1428,7 +1446,7 @@ def run_ranking(
         "status": status,
         "definition": ranking_definition_to_dict(definition),
         "parameters": parameters,
-        "snapshot_id": data.snapshot_id,
+        "snapshot_id": source_id,
         "benchmark": dict(benchmark_cfg),
         "sources": [
             {"product_id": item["product_id"], "source": item.get("source", {})}
