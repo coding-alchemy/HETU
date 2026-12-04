@@ -19,9 +19,10 @@ from hetu_data.library import (
     read_scoped_product,
     selected_snapshot_assets,
 )
-from hetu_data.models import LibraryRef
+from hetu_data.models import DailyRef, LibraryRef
 
 from hetu_quant.backtest_data import (
+    _SIGNAL_USE,
     CN,
     _calendar_flags,
     _complete_month_ends,
@@ -30,7 +31,7 @@ from hetu_quant.backtest_data import (
     _signal_calendar,
     read_low_volatility_inputs,
 )
-from hetu_quant.data import AccessDenied, DataQualityError, DataStore, SnapshotTamperedError
+from hetu_quant.data import TABLE_SCHEMAS, AccessDenied, DataQualityError, DataStore, SnapshotTamperedError
 from hetu_quant.models import RankingDefinition, ResultRef, SnapshotRef
 from hetu_quant.ranking import freeze_ranking_protocol, run_ranking
 from hetu_quant.strategies import build_signal_targets
@@ -39,8 +40,11 @@ STRATEGY = "low_volatility"
 _RESULT_KIND = "after_close"
 _OBS = ("code", "date", "open_raw", "high_raw", "low_raw", "close_raw", "volume_shares", "amount_cny",
         "product_id", "source_ref")
+_OBSERVATION_REVISION_FIELDS = (*_OBS[2:8], "revised_published_at")
 _OBSERVATION_USE = "daily_archive"
 _OBSERVATION_AUXILIARIES = ("calendar", "security_status", "security_events", "securities")
+_OBSERVATION_METRICS = dict(raw_change=("close_raw", 2), amount_median_20d=("amount_cny", 20),
+                            raw_volatility_60d=("close_raw", 61))
 _RULE = "37个完整月末形成36个月税前总收益；样本标准差、最低十分位、并列按代码、收盘时点市值加权"
 
 
@@ -58,12 +62,658 @@ def _manifest_path(root, result_id):
     return Path(root) / "results" / result_id / "result.json"
 
 
-def read_after_close(ref: ResultRef) -> dict:
+def _frozen_after_close(ref):
     path = _manifest_path(ref.root, ref.result_id)
     result = json.loads(path.read_text(encoding="utf-8"))
     if result.get("kind") != _RESULT_KIND or result.get("result_id") != ref.result_id:
         raise ValueError("所选结果不是有效的盘后发布")
     return result
+
+
+def read_after_close(ref: ResultRef) -> dict:
+    result = _frozen_after_close(ref)
+    _reopen_observations(result)
+    _reopen_observation_revisions(ref, result)
+    return result
+
+
+def _reopen_observations(result, *, alternate_root=None):
+    coordinates = [(row["code"], row["date"]) for row in result["observations"]]
+    if result["source"]["kind"] == "daily":
+        _reopen_daily_observations(result)
+    else:
+        _reopen_legacy_observations(result, alternate_root=alternate_root)
+    visible_codes = {row["code"] for row in result["observations"] if row.get("code")}
+    coverage = result["coverage"]
+    published_count = coverage["count"]
+    coverage["codes"] = [code for code in coverage["codes"] if code in visible_codes]
+    coverage["count"] = published_count if len(coverage["codes"]) == published_count else None
+    _reopen_coverage_and_identity(result, alternate_root=alternate_root)
+    hidden = {coordinate: set(row.get("restricted_fields", ())) & {"code", "date"}
+              for coordinate, row in zip(coordinates, result["observations"], strict=True)}
+    for gap in result["observation_gaps"]:
+        limited = hidden.get((gap.get("code"), gap.get("date")), ())
+        for field in limited:
+            gap.pop(field, None)
+        if "date" in limited:
+            for key in ("start", "end", "missing_dates"):
+                gap.pop(key, None)
+    dates = {row.get("date") for row in result["observations"]}
+    if result["actual_cutoff"] and result["actual_cutoff"] not in dates:
+        result["actual_cutoff"] = None
+    _reopen_signal_closes(result, alternate_root=alternate_root)
+    _reopen_legacy_sources(result)
+
+
+def _reopen_legacy_sources(result):
+    from hetu_quant.factors.sources import _permission_fields
+
+    source = result["source"]
+    visible = []
+    owners = {}
+    for asset in source.get("assets", ()):
+        try:
+            root = Path(asset["root"])
+            if not root.is_dir():
+                continue
+            if root not in owners:
+                owners[root] = DataStore(root)
+            owner = owners[root]
+            ref = SnapshotRef(asset["snapshot_id"], root)
+            manifest = owner.load_manifest(ref)
+            product, table = asset["product_id"], asset["table"]
+            metadata, permission = _permission_sources(owner, manifest, table, product)
+            bounds = [item["allowed_uses"] for item in (permission, *metadata) if "allowed_uses" in item]
+            uses = {_OBSERVATION_USE, _SIGNAL_USE, result["rankings"]["purpose"]}
+            for bound in bounds:
+                uses.intersection_update(bound if isinstance(bound, (list, tuple)) else ())
+            if not uses:
+                continue
+            allowed = _permission_fields(owner, manifest, table, product)
+            visible.append(asset if allowed is None or "source_ref" in allowed else {**asset, "sources": []})
+        except (OSError, KeyError, TypeError, ValueError, SnapshotTamperedError):
+            continue
+    source["assets"] = visible
+
+
+def _reopen_daily_observations(result, *, operation="read"):
+    from hetu_data.daily_read import read_daily_facts, reopen_daily_conflicts
+
+    observations = result["observations"]
+    windows = result.pop("_observation_windows", {})
+    conflicts = [gap for gap in result["observation_gaps"] if gap.get("sources")
+                 and gap["reason"] in {"conflicting_values", "revision_cycle"}]
+    if not observations and not conflicts:
+        return
+    metrics = {field for row in observations for field in _OBSERVATION_METRICS if row.get(field) is not None}
+    legacy = bool(metrics and not windows)
+    source = result["source"]
+    supported = {}
+    legacy_support = {}
+    current_windows = {}
+    known_closes = {}
+    witnesses = [([], True)] * len(conflicts)
+    try:
+        root = Path(source["root"])
+        if not (root / "catalog.sqlite").is_file():
+            raise FileNotFoundError(root)
+        fixed = DailyRef(root, source["root_id"], source["sequence"])
+        store = DataStore(root)
+        if observations:
+            dates = [row["date"] for row in observations]
+            start = min([*dates, *(windows[metric][0] for metric in metrics if metric in windows)])
+            codes = tuple(sorted({row["code"] for row in observations}))
+            current = read_daily_facts(
+                store, fixed, "daily_bars", codes=codes, start=start, end=max(dates), columns=_OBS,
+                purpose=_OBSERVATION_USE, operation=operation,
+            )["rows"]
+            supported = {(row["code"], row["date"]): row for row in current.to_dict("records")}
+            if metrics:
+                if legacy:
+                    start = (pd.Timestamp(result["trade_date"]) - pd.DateOffset(years=1)).date().isoformat()
+                calendar = read_daily_facts(
+                    store, fixed, "calendar", codes=(), start=start, end=max(dates),
+                    columns=("date", "is_trading_day"), purpose=_OBSERVATION_USE, require_all_witnesses=legacy,
+                    operation=operation,
+                )["rows"]
+                current_windows = _observation_windows(calendar, max(dates))
+                if legacy and (used := [days for metric, days in current_windows.items() if metric in metrics]):
+                    # Older releases did not save the inputs. They can be proved only when every
+                    # live candidate for each necessary date and field is visible and agrees.
+                    history = read_daily_facts(
+                        store, fixed, "daily_bars", codes=codes, start=min(days[0] for days in used), end=max(dates),
+                        columns=("code", "date", "close_raw", "amount_cny"), purpose=_OBSERVATION_USE,
+                        require_all_witnesses=True, operation=operation,
+                    )["rows"]
+                    legacy_support = {(row["code"], row["date"]): row for row in history.to_dict("records")}
+            if any(row.get("revised_published_at") for row in observations):
+                known, _ = read_known_closes(store, fixed, codes=codes, start=date.fromisoformat(min(dates)),
+                                             end=date.fromisoformat(max(dates)),
+                                             at=datetime.fromisoformat(result["generated_at"]),
+                                             purpose=_OBSERVATION_USE, operation=operation)
+                known_closes = {(row["code"], row["date"]): row for row in known.to_dict("records")}
+        if conflicts:
+            witnesses = reopen_daily_conflicts(store, fixed, "daily_bars", conflicts, purpose=_OBSERVATION_USE,
+                                               operation=operation)
+    except (OSError, ValueError, KeyError, TypeError, SnapshotTamperedError) as error:
+        result["observation_source_limit"] = f"原日库读入受限：{error}"
+
+    for row in observations:
+        coordinate = row["code"], row["date"]
+        matching = supported.get(coordinate, {})
+        restricted = [field for field in _OBS if row.get(field) is not None and row[field] != matching.get(field)]
+        inputs = row.pop("_metric_inputs", {})
+        for metric, (field, _) in _OBSERVATION_METRICS.items():
+            if row.get(metric) is None:
+                continue
+            days = current_windows.get(metric, ())
+            if legacy:
+                proved = days and all(pd.notna(legacy_support.get((row["code"], day), {}).get(field)) for day in days)
+            else:
+                proved = days and days == windows.get(metric) and inputs.get(metric) == [
+                    supported.get((row["code"], day), {}).get(field) for day in days
+                ]
+            if field in restricted or not proved:
+                restricted.append(metric)
+        if legacy and any(metric in restricted for metric in _OBSERVATION_METRICS):
+            row["observation_limit"] = "旧发布未保存实际取样，当前获准凭据不足以复核该指标"
+        if published := row.get("revised_published_at"):
+            known = known_closes.get(coordinate, {})
+            if ("close_raw" in restricted or known.get("close_raw") != row.get("close_raw")
+                    or known.get("published_at") != published):
+                restricted.append("revised_published_at")
+        if "close_raw" in restricted and row.get("version_note") is not None:
+            restricted.append("version_note")
+        if restricted:
+            row.update(dict.fromkeys(restricted))
+            row["restricted_fields"] = restricted
+    for gap, (visible, restricted) in zip(conflicts, witnesses, strict=True):
+        gap["sources"] = visible
+        if restricted:
+            gap["source_limit"] = "部分冲突凭据或字段当前不可查阅"
+
+
+def _legacy_observation_source(result, alternate_root=None):
+    from hetu_data.daily_migration import migrated_library
+    from hetu_data.daily_store import legacy_operation
+    from hetu_data.library import load_library
+
+    source = result["source"]
+    root = Path(source["root"])
+    fixed = (LibraryRef if source["kind"] == "library" else SnapshotRef)(source["id"], root)
+    candidates = dict.fromkeys(path for path in (str(root), alternate_root, os.environ.get("HETU_DATA_ROOT")) if path)
+    for path in candidates:
+        if not Path(path).is_dir():
+            continue
+        store = DataStore(Path(path))
+        try:
+            if source["kind"] == "library":
+                document = (load_library(store, fixed) if store.root.resolve() == root.resolve()
+                            else migrated_library(store, fixed))
+                if document:
+                    return store, fixed, document
+            elif mapped := legacy_operation(store, fixed):
+                return store, mapped, None
+            elif store.root.resolve() == root.resolve():
+                store.load_manifest(fixed)
+                return store, fixed, None
+        except (OSError, ValueError, KeyError, SnapshotTamperedError):
+            continue
+    raise FileNotFoundError(f"原输入或迁移映射不可用：{root}/{source['id']}")
+
+
+def _reopen_fields(store, fixed, document, table, *, start, end, codes, fields, purpose, cutoff=None, operation="read"):
+    from hetu_data.daily_read import read_daily_facts
+    from hetu_data.library import _read_migrated_library, _select_revisions
+
+    from hetu_quant.factors.sources import _permission_fields
+
+    if isinstance(fixed, DailyRef):
+        return read_daily_facts(store, fixed, table, codes=codes, start=start, end=end, columns=fields,
+                                purpose=purpose, as_of=cutoff, operation=operation)["rows"]
+    if document and document.get("_migrated_daily"):
+        return _read_migrated_library(store, document, table, codes=codes, start=start, end=end, columns=fields,
+                                      purpose=purpose, as_of=cutoff)
+    if isinstance(fixed, SnapshotRef) and store.load_manifest(fixed).get("daily_operation"):
+        from hetu_data.daily_read import project_daily_rows
+        from hetu_data.daily_store import operation_rows
+
+        receipt = store.load_manifest(fixed)["daily_operation"]
+        bound = {"start": start, "end": end} if "date" in fields else {}
+        rows = operation_rows(store, receipt, table, codes=codes, **bound)
+        return project_daily_rows(store.current_daily_permissions(), table, rows, fields, purpose, "read", cutoff)[
+            "rows"
+        ]
+    products, _ = _observation_products(store, fixed, str(end), table, purpose=purpose)
+    frames = []
+    for owner, member, manifest in selected_snapshot_assets(store, fixed, table):
+        key = str(owner.root.resolve()), member.snapshot_id
+        for product in products.get(key, ()):
+            allowed = _permission_fields(owner, manifest, table, product)
+            columns = tuple(field for field in fields if allowed is None or field in allowed)
+            if not columns:
+                continue
+            frame = read_scoped_product(owner, member, table, codes=codes, start=start, end=end,
+                                        columns=columns, product_id=product)
+            frames.append(frame.assign(source_root=key[0], snapshot_id=key[1], product_id=product))
+    if not frames:
+        return pd.DataFrame(columns=fields)
+    merged = pd.concat(frames, ignore_index=True)
+    if document:
+        merged = _select_revisions(merged, table, document["revision_selections"])
+    return merged.reindex(columns=fields)
+
+
+def _reopen_coverage_and_identity(result, *, alternate_root=None, operation="read"):
+    coverage = result["coverage"]
+    unsettled = set(coverage["suspended"]) | set(coverage["unresolved"])
+    identities = result.get("identity_evidence", ())
+    if not unsettled and not identities:
+        return
+    proved_suspended, visible_codes, visible_identities = set(), set(), []
+    try:
+        source = result["source"]
+        if source["kind"] == "daily":
+            root = Path(source["root"])
+            if not (root / "catalog.sqlite").is_file():
+                raise FileNotFoundError(root)
+            store, fixed, document = DataStore(root), DailyRef(root, source["root_id"], source["sequence"]), None
+        else:
+            store, fixed, document = _legacy_observation_source(result, alternate_root)
+        day = date.fromisoformat(result["trade_date"])
+        if unsettled:
+            codes = tuple(sorted(unsettled))
+            statuses = _reopen_fields(store, fixed, document, "security_status", start=day, end=day, codes=codes,
+                                      fields=("code", "date", "is_suspended"), purpose=_OBSERVATION_USE,
+                                      operation=operation)
+            statuses = statuses.loc[statuses.date.eq(str(day))].dropna(subset=["code"])
+            visible_codes.update(statuses.code)
+            for code, rows in statuses.groupby("code"):
+                flags = set(rows.is_suspended.dropna().astype(str).str.lower())
+                if flags and flags <= {"true", "1"}:
+                    proved_suspended.add(code)
+            remaining = tuple(sorted(unsettled - visible_codes))
+            if remaining:
+                bars = _reopen_fields(store, fixed, document, "daily_bars", start=date.min, end=day, codes=remaining,
+                                      fields=("code", "date"), purpose=_OBSERVATION_USE, operation=operation)
+                visible_codes.update(bars.code.dropna())
+        if identities:
+            visible_identities = _reopen_identity_rows(store, fixed, document, result, identities, day, operation)
+    except (OSError, ValueError, KeyError, TypeError, SnapshotTamperedError):
+        pass
+    visible_codes.update(row["code"] for row in visible_identities if row.get("code"))
+    coverage["suspended"] = sorted(set(coverage["suspended"]) & proved_suspended)
+    coverage["unresolved"] = sorted((unsettled - set(coverage["suspended"])) & visible_codes)
+    if unsettled - visible_codes:
+        coverage["status_limited"] = True
+    result["identity_evidence"] = visible_identities
+
+
+def _reopen_identity_rows(store, fixed, document, result, identities, day, operation):
+    from hetu_quant.backtest_data import _scope_objects
+
+    cutoff = datetime.fromisoformat(result["cutoff"])
+    codes = tuple(sorted({item["code"] for item in identities}))
+    hist = _reopen_fields(store, fixed, document, "historical_securities", start=date.min, end=day, codes=codes,
+                          fields=("code", "valid_from", "valid_to", "listed", "source_ref", "evidence_ref"),
+                          purpose=_SIGNAL_USE, cutoff=cutoff, operation=operation)
+    if hist.empty:
+        return []
+    proof = _reopen_fields(store, fixed, document, "knowledge_evidence", start=date.min, end=day, codes=(),
+                           fields=("record_key", "table_name", "evidence_ref", "verified"), purpose=_SIGNAL_USE,
+                           cutoff=cutoff, operation=operation)
+    verified = {(row.record_key, row.evidence_ref) for row in proof.itertuples(index=False)
+                if row.table_name == "historical_securities" and str(row.verified).lower() in ("1", "true")}
+    _, objects = _scope_objects(store, fixed, str(day), str(day), cutoff)
+    roster = {(item["code"], item.get("valid_from")): item for item in (objects or ())}
+    visible = []
+    for item in identities:
+        matches = hist.loc[hist.code.eq(item["code"]) & hist.valid_from.eq(item["valid_from"])]
+        if matches.empty:
+            continue
+        projected = {field: item[field] for field in ("code", "valid_from", "valid_to", "source_ref")
+                     if field in item and matches[field].dropna().eq(item[field]).any()}
+        if (item["code"], item.get("evidence_ref")) in verified and matches.evidence_ref.eq(item["evidence_ref"]).any():
+            projected["evidence_ref"] = item["evidence_ref"]
+        for row in matches.itertuples(index=False):
+            if pd.isna(row.listed) or "valid_to" not in projected and item.get("valid_to"):
+                continue
+            active = str(row.listed).lower() in ("true", "1") and not (
+                pd.notna(row.valid_to) and row.valid_to and row.valid_to < str(day))
+            if active == item.get("active") and "evidence_ref" in projected:
+                projected["active"] = active
+        original = roster.get((item["code"], item["valid_from"]), {})
+        if "evidence_ref" in projected:
+            for field in ("identity_id", "continuation"):
+                if field in item and original.get(field) == item[field]:
+                    projected[field] = item[field]
+        visible.append(projected)
+    return visible
+
+
+def _legacy_library_bars(store, fixed, document, *, codes, start, end, fields, purpose):
+    from hetu_data.browse import BrowseSelection, _scoped_bar_page
+    from hetu_data.library import _product_read_scope, _read_migrated_library
+
+    from hetu_quant.factors.sources import _permission_fields
+
+    projection = ("code", "date", *sorted(fields))
+    if document.get("_migrated_daily"):
+        if purpose == _OBSERVATION_USE:
+            result = query_library(store, fixed, codes=codes, start=start, end=end, columns=projection)
+            return result["bars"].reindex(columns=projection)
+        return _read_migrated_library(store, document, "daily_bars", codes=codes, start=start, end=end,
+                                      columns=projection, purpose=purpose)
+    scopes = []
+    for table in ("daily_bars", *_OBSERVATION_AUXILIARIES):
+        products, _ = _observation_products(store, fixed, str(end), table, purpose=purpose)
+        for owner, member, manifest in selected_snapshot_assets(store, fixed, table):
+            key = str(owner.root.resolve()), member.snapshot_id
+            for product in products.get(key, ()):
+                scope = _product_read_scope(owner, product, codes=codes if table != "calendar" else None,
+                                            start=start, end=end)
+                if scope is None:
+                    continue
+                subjects, left, right = scope
+                allowed = _permission_fields(owner, manifest, table, product)
+                scopes.append(dict(root=key[0], snapshot_id=key[1], product_id=product, table=table,
+                                   allowed=True, subjects=subjects or (), start=left, end=right,
+                                   fields=TABLE_SCHEMAS[table]["columns"] if allowed is None else allowed))
+    selection = BrowseSelection(fixed, purpose, "daily_bars", projection, codes, start, end)
+    rows, total, _, _ = _scoped_bar_page(store, selection, scopes, document, 1, 5000)
+    if total > len(rows):
+        rows, _, _, _ = _scoped_bar_page(store, selection, scopes, document, 1, total)
+    return rows.reindex(columns=projection)
+
+
+def _legacy_revision_evidence(result, changes, *, alternate_root=None, purpose=_OBSERVATION_USE, cutoff=None):
+    from hetu_quant.factors.sources import _permission_fields
+
+    store, fixed, document = _legacy_observation_source(result, alternate_root)
+    dates = [date.fromisoformat(change["date"]) for change in changes]
+    start, end = min(dates), max(dates)
+    codes = tuple(sorted({change["code"] for change in changes}))
+    requested = {change["field"] for change in changes}
+    check_time = "revised_published_at" in requested
+    fields = requested - {"revised_published_at"}
+    cutoff = cutoff or datetime.fromisoformat(result["generated_at"])
+    if check_time:
+        fields.add("close_raw")
+    if document is not None:
+        bars = _legacy_library_bars(store, fixed, document, codes=codes, start=start, end=end, fields=fields,
+                                     purpose=purpose)
+        visible = _agreed_observations([bars])
+        if check_time:
+            _legacy_observation_times(store, fixed, visible, codes=codes, start=start, end=end,
+                                      cutoff=cutoff, purpose=purpose)
+        return visible
+    manifest = store.load_manifest(fixed)
+    if receipt := manifest.get("daily_operation"):
+        from hetu_data.daily_read import project_daily_rows
+        from hetu_data.daily_store import operation_rows
+
+        candidates = operation_rows(store, receipt, "daily_bars", codes=codes, start=start, end=end)
+        current = project_daily_rows(store.current_daily_permissions(), "daily_bars", candidates,
+                                     ("code", "date", *sorted(fields)), purpose, "read", None, attest=check_time)
+        visible = _agreed_observations([current["rows"]])
+        for row in current.get("attested_records", ()):
+            support = visible.get((row.get("code"), row.get("date")))
+            stamps = [item["published_at"] for item in row.get("field_evidence", {}).get("close_raw", {}).get(
+                "sources", ()) if item.get("published_at") and _public_at(item["published_at"], cutoff)]
+            if support is not None and stamps:
+                support["revised_published_at"] = max(stamps, key=datetime.fromisoformat)
+        return visible
+    key = str(store.root.resolve()), fixed.snapshot_id
+    products, _ = _observation_products(store, fixed, str(end), "daily_bars", purpose=purpose)
+    frames = []
+    for product in products.get(key, ()):
+        allowed = _permission_fields(store, manifest, "daily_bars", product)
+        if allowed is not None and not {"code", "date"} <= allowed:
+            continue
+        readable = fields if allowed is None else fields & allowed
+        if not readable:
+            continue
+        frame = read_scoped_product(store, fixed, "daily_bars", codes=codes, start=start, end=end,
+                                    columns=("code", "date", *sorted(readable)), product_id=product)
+        if not frame.empty:
+            frames.append(frame)
+    visible = _agreed_observations(frames)
+    if check_time and visible:
+        _legacy_observation_times(store, fixed, visible, codes=codes, start=start, end=end,
+                                  cutoff=cutoff, purpose=purpose)
+    return visible
+
+
+def _agreed_observations(frames):
+    if not frames:
+        return {}
+    grouped = pd.concat(frames, ignore_index=True).groupby(["code", "date"])
+    agreed = grouped.first().where(grouped.nunique().eq(1))
+    return agreed.astype(object).where(agreed.notna(), None).to_dict("index")
+
+
+def _legacy_observation_times(store, fixed, visible, *, codes, start, end, cutoff, purpose):
+    from hetu_data.library import _LEGACY_CLOSE_FIELDS, load_library
+
+    from hetu_quant.factors.sources import _permission_fields
+
+    if isinstance(fixed, LibraryRef) and load_library(store, fixed).get("_migrated_daily"):
+        known, _ = read_known_closes(store, fixed, codes=codes, start=start, end=end, at=cutoff, purpose=purpose)
+        for row in _json_records(known):
+            if (state := visible.get((row["code"], row["date"]))) is not None and row["close_raw"] == state.get(
+                "close_raw"
+            ) and row["published_at"]:
+                state.update(revised_published_at=row["published_at"], _close_source=row)
+        return
+    scopes = {}
+    with_reference = set()
+    for table, required in (("daily_bars", {"code", "date", "close_raw"}),
+                            ("knowledge_evidence", _LEGACY_CLOSE_FIELDS | {"supersedes"})):
+        products, _ = _observation_products(store, fixed, str(end), table, purpose=purpose)
+        scopes[table] = {}
+        for owner, member, manifest in selected_snapshot_assets(store, fixed, table):
+            key = str(owner.root.resolve()), member.snapshot_id
+            scopes[table][key] = []
+            for product in products.get(key, ()):
+                allowed = _permission_fields(owner, manifest, table, product)
+                if allowed is None or required <= allowed:
+                    scopes[table][key].append(product)
+                    if table == "daily_bars" and (allowed is None or "source_ref" in allowed):
+                        with_reference.add((*key, product))
+    known, _ = read_known_closes(store, fixed, codes=codes, start=start, end=end, at=cutoff, purpose=purpose,
+                                 daily_products=scopes["daily_bars"], knowledge_products=scopes["knowledge_evidence"])
+    for row in known.itertuples(index=False):
+        if (state := visible.get((row.code, row.date))) is not None and row.close_raw == state.get("close_raw"):
+            state["revised_published_at"] = row.published_at
+            proof = row._asdict()
+            if (row.source_root, row.snapshot_id, row.product_id) not in with_reference:
+                proof.pop("source_ref", None)
+            state["_close_source"] = proof
+
+
+def _reopen_signal_closes(result, *, alternate_root=None):
+    closes = result.get("close_evidence", ())
+    if not closes:
+        return
+    result["close_evidence"] = []
+    source = result["source"]
+    try:
+        cutoff = datetime.fromisoformat(result["cutoff"])
+        if source["kind"] == "daily":
+            root = Path(source["root"])
+            if not (root / "catalog.sqlite").is_file():
+                return
+            codes = tuple(sorted({row["code"] for row in closes}))
+            days = [date.fromisoformat(row["date"]) for row in closes]
+            known, _ = read_known_closes(DataStore(root), DailyRef(root, source["root_id"], source["sequence"]),
+                                         codes=codes, start=min(days), end=max(days), at=cutoff, purpose=_SIGNAL_USE)
+            sources = {(row["code"], row["date"]): row for row in _json_records(known)}
+        else:
+            store, fixed, _ = _legacy_observation_source(result, alternate_root)
+            codes = tuple(sorted({row["code"] for row in closes}))
+            days = [date.fromisoformat(row["date"]) for row in closes]
+            visible = {(row["code"], row["date"]): {"close_raw": row["close_raw"]} for row in closes}
+            _legacy_observation_times(store, fixed, visible, codes=codes, start=min(days), end=max(days),
+                                      cutoff=cutoff, purpose=_SIGNAL_USE)
+            sources = {coordinate: state["_close_source"] for coordinate, state in visible.items()
+                       if state.get("_close_source")}
+    except (OSError, ValueError, KeyError, TypeError, SnapshotTamperedError):
+        return
+    for row in closes:
+        proof = sources.get((row["code"], row["date"]), {})
+        if proof.get("close_raw") == row["close_raw"] and proof.get("published_at"):
+            values = {key: value for key, value in row.items() if key in proof and proof[key] == value}
+            if "target_code" in row:
+                values["target_code"] = row["target_code"]
+            result["close_evidence"].append(values)
+
+
+def _reopen_legacy_observations(result, *, alternate_root=None):
+    observations = result["observations"]
+    windows = result.pop("_observation_windows", {})
+    requested = [dict(code=row["code"], date=row["date"], field=field) for row in observations
+                 for field in (*_OBSERVATION_REVISION_FIELDS, "product_id", "source_ref") if row.get(field) is not None]
+    evidence = {}
+    history, current_windows = {}, {}
+    if requested:
+        try:
+            evidence = _legacy_revision_evidence(result, requested, alternate_root=alternate_root)
+        except (OSError, ValueError, KeyError, TypeError, SnapshotTamperedError) as error:
+            result["observation_source_limit"] = str(error)
+        if any(row.get(metric) is not None for row in observations for metric in _OBSERVATION_METRICS):
+            history, current_windows = _legacy_metric_evidence(result, alternate_root=alternate_root, windows=windows)
+    for row in observations:
+        coordinate = row["code"], row["date"]
+        support = evidence.get(coordinate, {})
+        restricted = [f for f in _OBSERVATION_REVISION_FIELDS if row.get(f) is not None and support.get(f) != row[f]]
+        restricted.extend(f for f in ("product_id", "source_ref")
+                          if row.get(f) is not None and support.get(f) != row[f])
+        if not support:
+            restricted.extend(f for f in ("code", "date") if row.get(f) is not None)
+        inputs = row.pop("_metric_inputs", {})
+        for metric, (field, _) in _OBSERVATION_METRICS.items():
+            if row.get(metric) is None:
+                continue
+            days = current_windows.get(metric, ())
+            points = [history.get((coordinate[0], day), {}).get(field) for day in days]
+            proved = days and all(point is not None for point in points)
+            if proved and windows:
+                proved = days == windows.get(metric) and points == inputs.get(metric)
+            elif proved:
+                proved = _observation_metric_value(metric, pd.Series(points)) == row[metric]
+            if field in restricted or not proved:
+                restricted.append(metric)
+        if restricted:
+            row.update(dict.fromkeys(restricted))
+            row["restricted_fields"] = restricted
+    _reopen_legacy_conflicts(result)
+
+
+def _legacy_metric_evidence(result, *, alternate_root, windows):
+    from hetu_data.library import _read_migrated_library, _select_revisions
+
+    from hetu_quant.factors.sources import _permission_fields
+
+    try:
+        cutoff = result["actual_cutoff"]
+        end = date.fromisoformat(cutoff)
+        start = (date.fromisoformat(min(days[0] for days in windows.values())) if windows else
+                 (pd.Timestamp(result["trade_date"]) - pd.DateOffset(years=1)).date())
+        store, fixed, document = _legacy_observation_source(result, alternate_root)
+        fields = ("date", "is_trading_day")
+        if document and document.get("_migrated_daily"):
+            calendar = _read_migrated_library(store, document, "calendar", codes=(), start=start, end=end,
+                                             columns=fields, purpose=_OBSERVATION_USE)
+        elif isinstance(fixed, SnapshotRef) and store.load_manifest(fixed).get("daily_operation"):
+            calendar = store.read_range(fixed, "calendar", codes=(), start=start, end=end, columns=fields)
+        else:
+            products, _ = _observation_products(store, fixed, cutoff, "calendar")
+            frames = []
+            for owner, ref, manifest in selected_snapshot_assets(store, fixed, "calendar"):
+                key = str(owner.root.resolve()), ref.snapshot_id
+                for product in products.get(key, ()):
+                    allowed = _permission_fields(owner, manifest, "calendar", product)
+                    permitted = fields if allowed is None or set(fields) <= allowed else ("date",)
+                    frame = read_scoped_product(owner, ref, "calendar", codes=(), start=start, end=end,
+                                                columns=permitted, product_id=product)
+                    frames.append(frame.assign(source_root=key[0], snapshot_id=key[1], product_id=product))
+            calendar = pd.concat(frames, ignore_index=True).reindex(columns=(
+                *fields, "source_root", "snapshot_id", "product_id",
+            )) if frames else pd.DataFrame(columns=fields)
+            if document and not calendar.empty:
+                calendar = _select_revisions(calendar, "calendar", document["revision_selections"])
+        current = _observation_windows(calendar, cutoff)
+        requests = [dict(code=row["code"], date=day, field=field)
+                    for metric, days in current.items() for row in result["observations"]
+                    if row.get(metric) is not None
+                    for day in (days[0], days[-1]) for field in (_OBSERVATION_METRICS[metric][0],)]
+        if requests:
+            return _legacy_revision_evidence(result, requests, alternate_root=alternate_root), current
+    except (OSError, KeyError, TypeError, ValueError, SnapshotTamperedError):
+        pass
+    return {}, {}
+
+
+def _reopen_legacy_conflicts(result):
+    from hetu_data.library import _product_read_scope
+
+    from hetu_quant.factors.sources import _permission_fields
+
+    for gap in result["observation_gaps"]:
+        original = gap.get("sources")
+        if not isinstance(original, list) or not original:
+            continue
+        projection = []
+        for witness in original:
+            try:
+                root = Path(witness["source_root"])
+                if not root.is_dir():
+                    continue
+                owner = DataStore(root)
+                ref = SnapshotRef(witness["snapshot_id"], root)
+                key = str(owner.root.resolve()), ref.snapshot_id
+                product = witness["product_id"]
+                allowed, _ = _observation_products(owner, ref, gap["date"], "daily_bars")
+                day = date.fromisoformat(gap["date"])
+                if product not in allowed.get(key, ()) or _product_read_scope(
+                    owner, product, codes=(gap["code"],), start=day, end=day,
+                ) is None:
+                    continue
+                fields = _permission_fields(owner, owner.load_manifest(ref), "daily_bars", product)
+                if fields is None or {"code", "date", gap["field"]} <= fields:
+                    projection.append(witness if fields is None or "source_ref" in fields else
+                                      {key: value for key, value in witness.items() if key != "source_ref"})
+            except (OSError, ValueError, KeyError, TypeError, SnapshotTamperedError):
+                continue
+        if projection != original:
+            gap["sources"] = projection
+            gap["source_limit"] = "部分冲突凭据或字段当前不可查阅"
+
+
+def _reopen_observation_revisions(ref, result):
+    changes = [change for change in result.get("revision_changes", ())
+               if change["field"] in _OBSERVATION_REVISION_FIELDS]
+    if not changes:
+        return
+    try:
+        original = _frozen_after_close(ResultRef(result["revision_of"], ref.root, "limited"))
+    except (OSError, ValueError, KeyError, TypeError):
+        original = {}
+    if original:
+        _reopen_observations(original, alternate_root=result["source"]["root"])
+        if limit := original.get("observation_source_limit"):
+            result["revision_source_limit"] = limit
+    for side, release in (("before", original), ("after", result)):
+        evidence = {(row["code"], row["date"]): row for row in release.get("observations", ())}
+        for change in changes:
+            state = evidence.get((change["code"], change["date"]), {})
+            if change[side] is not None and change[side] != state.get(change["field"]):
+                change[side] = "受限"
+    visible_coordinates = {(row["code"], row["date"]) for release in (original, result)
+                           for row in release.get("observations", ())}
+    for change in changes:
+        if (change["code"], change["date"]) not in visible_coordinates:
+            change["code"] = change["date"] = None
 
 
 def _public_result_docs(root):
@@ -77,6 +727,8 @@ def _public_result_docs(root):
 
 
 def _sources(store, source, tables):
+    if isinstance(source, DailyRef):
+        return []  # The fixed daily source and per-row provenance are recorded on the publication.
     seen = {}
     for table in tables:
         for owner, ref, manifest in selected_snapshot_assets(store, source, table):
@@ -96,7 +748,9 @@ def _sources(store, source, tables):
     return list(seen.values())
 
 
-def _observation_products(store, source, day, table):
+def _observation_products(store, source, day, table, *, purpose=_OBSERVATION_USE):
+    if isinstance(source, DailyRef):
+        return {}, []  # The daily reader rechecks each fact against the requested purpose.
     products, gaps = {}, []
     for owner, ref, manifest in selected_snapshot_assets(store, source, table):
         root = str(owner.root.resolve())
@@ -107,18 +761,24 @@ def _observation_products(store, source, day, table):
                 uses = [entry["allowed_uses"] for entry in [permission, *sources] if "allowed_uses" in entry]
                 explicit_use = table in {"calendar", "security_status", "knowledge_evidence"}
                 if ((uses or not explicit_use)
-                        and all(isinstance(scope, list) and _OBSERVATION_USE in scope for scope in uses)):
+                        and all(isinstance(scope, list) and purpose in scope for scope in uses)):
                     products.setdefault((root, ref.snapshot_id), []).append(product)
                     continue
                 reason = "原价观察用途未许可"
             except AccessDenied as error:
                 reason = str(error)
             gaps.append(dict(date=day, field=table, source_root=root, snapshot_id=ref.snapshot_id,
-                             product_id=product, purpose=_OBSERVATION_USE, reason=reason))
+                             product_id=product, purpose=purpose, reason=reason))
     return products, gaps
 
 
 def _read_observation_table(store, source, table, *, start, end, codes, fields, products):
+    if isinstance(source, DailyRef):
+        from hetu_data.daily_read import read_daily_facts
+
+        return read_daily_facts(
+            store, source, table, codes=codes, start=start, end=end, columns=fields, purpose=_OBSERVATION_USE,
+        )["rows"]
     frames = []
     for owner, ref, _ in selected_snapshot_assets(store, source, table):
         key = str(owner.root.resolve()), ref.snapshot_id
@@ -131,6 +791,14 @@ def _read_observation_table(store, source, table, *, start, end, codes, fields, 
 
 
 def _observation_bars(store, source, start, through, codes, products):
+    if isinstance(source, DailyRef):
+        from hetu_data.daily_read import read_daily_facts
+
+        result = read_daily_facts(
+            store, source, "daily_bars", codes=codes, start=start, end=through, columns=_OBS, purpose=_OBSERVATION_USE,
+            attest_conflicts=True,
+        )
+        return result["rows"], result["gaps"]
     if isinstance(source, LibraryRef) and codes:
         result = query_library(store, source, codes=codes, start=start, end=through,
                                daily_products=products["daily_bars"],
@@ -150,10 +818,27 @@ def _conflicting_observation(rows, code, day, field):
     return dict(code=code, date=day, field=field, reason="行情冲突", sources=_json_records(details))
 
 
-def _observation_metrics(bars, calendar, day, codes):
-    observations, gaps = [], []
+def _observation_windows(calendar, day):
     documented = _calendar_flags(calendar)
     sessions = sorted(period for period, trading in documented.items() if trading and period <= day)
+    windows = {}
+    for metric, (_, needed) in _OBSERVATION_METRICS.items():
+        recent = sessions[-needed:]
+        if (len(recent) == needed and recent[-1] == day
+                and set(pd.date_range(recent[0], day).strftime("%Y-%m-%d")).issubset(documented)):
+            windows[metric] = recent
+    return windows
+
+
+def _observation_metric_value(metric, values):
+    if metric == "amount_median_20d":
+        return float(values.median())
+    returns = values.pct_change(fill_method=None).dropna()
+    return float(returns.iloc[-1] if metric == "raw_change" else returns.std(ddof=1) * (252 ** 0.5))
+
+
+def _observation_metrics(bars, windows, day, codes, *, freeze_inputs=False):
+    observations, gaps = [], []
     for code in codes:
         own = bars[bars.code.eq(code)]
         row = own[own.date.eq(day)]
@@ -174,12 +859,9 @@ def _observation_metrics(bars, calendar, day, codes):
         counts = by_date.nunique()
         history = by_date.first().where(counts.eq(1))
         conflicts = set()
-        for needed, field in ((2, "raw_change"), (20, "amount_median_20d"), (61, "raw_volatility_60d")):
-            recent = sessions[-needed:]
+        for field, (input_field, needed) in _OBSERVATION_METRICS.items():
             missing_dates = []
-            input_field = "amount_cny" if field == "amount_median_20d" else "close_raw"
-            if (len(recent) != needed or recent[-1] != day
-                    or not set(pd.date_range(recent[0], day).strftime("%Y-%m-%d")).issubset(documented)):
+            if not (recent := windows.get(field)):
                 gap = dict(reason="获许可的连续交易日历不足", input_field="calendar", required_sessions=needed)
             else:
                 competing = counts[input_field].reindex(recent[:-1]).gt(1)
@@ -189,11 +871,9 @@ def _observation_metrics(bars, calendar, day, codes):
                 missing_dates = values.index[~usable].tolist()
                 gap = dict(reason="连续有效交易日或字段不足", input_field=input_field)
                 if not missing_dates:
-                    if field == "amount_median_20d":
-                        fact[field] = float(values.median())
-                    else:
-                        returns = values.pct_change(fill_method=None).dropna()
-                        fact[field] = float(returns.iloc[-1] if needed == 2 else returns.std(ddof=1) * (252 ** 0.5))
+                    fact[field] = _observation_metric_value(field, values)
+                    if freeze_inputs:
+                        fact.setdefault("_metric_inputs", {})[field] = values.tolist()
             if field not in fact:
                 if missing_dates:
                     gap.update(start=missing_dates[0], end=missing_dates[-1], missing_dates=missing_dates)
@@ -205,6 +885,8 @@ def _observation_metrics(bars, calendar, day, codes):
 
 
 def _ranking_input(store, source, purpose):
+    if isinstance(source, DailyRef):
+        return source
     tables = {"calendar", "daily_bars", "security_status", "corporate_actions", "boards", "memberships", "index_bars"}
     if isinstance(source, LibraryRef):
         from hetu_data.library import load_library
@@ -233,6 +915,8 @@ def _ranking_input(store, source, purpose):
 
 
 def _rankings(store, source, day, staging):
+    from hetu_quant.daily_research import daily_id
+
     as_of = datetime.combine(day, time.max, CN)
     purpose = "ranking_current" if day == datetime.now(CN).date() else "ranking_historical"
     try:
@@ -241,7 +925,8 @@ def _rankings(store, source, day, staging):
             raise ValueError(f"{purpose} 缺少唯一获许可的配套快照、板块成员、基准或行动数据")
         # The original ranking endpoint freezes and applies its own snapshot, membership and benchmark rules.
         definition = freeze_ranking_protocol(RankingDefinition(
-            as_of=as_of, cutoff=day, snapshot_id=ref.snapshot_id, benchmark_id="csi300_price",
+            as_of=as_of, cutoff=day, snapshot_id=daily_id(ref) if isinstance(ref, DailyRef) else ref.snapshot_id,
+            benchmark_id="csi300_price",
             parameters={"purpose": purpose},
         ))
         ranked = run_ranking(definition, ref, staging / "ranking", as_of_boundary=True)
@@ -280,6 +965,7 @@ def _read_observations(store, source, *, trade_date, staging):
     valid = bars[bars[list(_OBS[2:8])].notna().any(axis=1)]
     actual = str(valid.date.max()) if not valid.empty else None
     observations = []
+    windows = {}
     if actual:
         try:
             calendar = _read_observation_table(store, source, "calendar", start=start, end=date.fromisoformat(actual),
@@ -288,8 +974,12 @@ def _read_observations(store, source, *, trade_date, staging):
         except (AccessDenied, SnapshotTamperedError) as error:
             calendar = pd.DataFrame(columns=["date", "is_trading_day"])
             gaps.append(dict(date=day, field="calendar", reason=str(error)))
-        observations, observed_gaps = _observation_metrics(valid, calendar, actual, codes)
-        gaps.extend(observed_gaps)
+        windows = _observation_windows(calendar, actual)
+        observations, observed_gaps = _observation_metrics(valid, windows, actual, codes, freeze_inputs=True)
+        conflicts = {(issue.get("code"), issue.get("date"), issue["field"]) for issue in issues
+                     if issue["reason"] in {"conflicting_values", "revision_cycle"}}
+        gaps.extend(gap for gap in observed_gaps if gap["reason"] != "原价或成交字段缺证"
+                    or (gap.get("code"), gap.get("date"), gap["field"]) not in conflicts)
         at = datetime.combine(trade_date, time(15), CN)
         try:
             knowledge_products, denied = _observation_products(store, source, actual, "knowledge_evidence")
@@ -327,7 +1017,7 @@ def _read_observations(store, source, *, trade_date, staging):
                                                     suspended=suspended,
                                                     unresolved=sorted(set(codes) - set(present) - set(suspended))),
                 observations=observations, observation_gaps=gaps,
-                rankings=_rankings(store, source, trade_date, staging))
+                rankings=_rankings(store, source, trade_date, staging), _observation_windows=windows)
 
 
 def _target_record(target):
@@ -341,6 +1031,7 @@ def _target_record(target):
 
 
 def _previous(store, source, root, before, cutoff):
+    from hetu_quant.daily_research import daily_id
     saved = {}
     original_releases = sorted(_public_result_docs(root), key=lambda d: (d["generated_at"], d["result_id"]))
     for doc in original_releases:
@@ -360,7 +1051,8 @@ def _previous(store, source, root, before, cutoff):
         if target.status == "ready":
             return dict(signal_date=day, targets=_json_records(target.targets), origin="recomputed", result_id=None,
                         computed_at=datetime.now(CN).isoformat(),
-                        source_id=getattr(source, "library_id", None) or source.snapshot_id), None
+                        source_id=(daily_id(source) if isinstance(source, DailyRef) else
+                                   getattr(source, "library_id", None) or source.snapshot_id)), None
         rejected.append(f"{day} {target.gaps[0]['reason'] if target.gaps else target.status}")
     return None, "；".join(rejected) or "历史日历或合格信号所需证据不足"
 
@@ -398,7 +1090,7 @@ def _target_changes(current, previous, candidates):
 
 
 def generate_after_close(
-    store: DataStore, source: SnapshotRef | LibraryRef, *, trade_date: date, output_root: Path,
+    store: DataStore, source: SnapshotRef | LibraryRef | DailyRef, *, trade_date: date, output_root: Path,
     revision_of: str | None = None,
 ) -> ResultRef:
     """Explicit workbench operation. Publish complete results with one rename."""
@@ -407,7 +1099,7 @@ def generate_after_close(
         raise ValueError("只能生成已经收盘的交易日观察")
     original = None
     if revision_of is not None:
-        original = read_after_close(ResultRef(revision_of, output_root, "limited"))
+        original = _frozen_after_close(ResultRef(revision_of, output_root, "limited"))
         if original["trade_date"] != str(trade_date) or original["strategy_id"] != STRATEGY or original["revision_of"]:
             raise ValueError("修订必须引用同日、同策略的原发布")
     result_id = f"close-{trade_date:%Y%m%d}-{uuid4().hex[:12]}"
@@ -424,12 +1116,18 @@ def generate_after_close(
         status = ("limited" if signal.status in {"blocked", "calendar_unknown"} or target["gaps"]
                   or observations["observation_gaps"] or observations["rankings"]["status"] != "complete"
                   else "complete")
-        source_id = source.library_id if isinstance(source, LibraryRef) else source.snapshot_id
+        if isinstance(source, DailyRef):
+            origin = dict(kind="daily", id=f"{source.root_id}/{source.sequence}",
+                          root_id=source.root_id, sequence=source.sequence)
+        elif isinstance(source, LibraryRef):
+            origin = dict(kind="library", id=source.library_id)
+        else:
+            origin = dict(kind="snapshot", id=source.snapshot_id)
         documents = _sources(store, source, ("daily_bars", *_OBSERVATION_AUXILIARIES, "historical_securities",
                                              "corporate_actions", "market_cap", "knowledge_evidence", "boards",
                                              "memberships", "index_bars", "theme_library"))
         data_marks = {src.get("data_nature") for document in documents for src in document["sources"]}
-        export_allowed = not any(
+        export_allowed = not isinstance(source, DailyRef) and not any(
             doc["fee_class"] == "paid" or any(src.get("allow_export") is False for src in doc["sources"])
             for doc in documents
         )
@@ -440,8 +1138,7 @@ def generate_after_close(
         value = dict(kind=_RESULT_KIND, result_id=result_id, status=status, strategy_id=STRATEGY,
                      trade_date=str(trade_date), signal_date=str(trade_date) if signal.status == "ready" else None,
                      cutoff=inputs.cutoff.isoformat(), generated_at=datetime.now(CN).isoformat(), rule=_RULE,
-                     source=dict(kind="library" if isinstance(source, LibraryRef) else "snapshot",
-                                 id=source_id, root=str(store.root.resolve()), assets=documents),
+                     source=dict(origin, root=str(store.root.resolve()), assets=documents),
                      data_nature="离线合成样例" if data_marks == {"离线合成样例"} else "已发布本地输入",
                      export_allowed=export_allowed, target=target, previous=previous, previous_gap=previous_gap,
                      revision_of=revision_of,
@@ -461,6 +1158,11 @@ def generate_after_close(
 def _frozen_evaluation_split(store, source, trade_date):
     """Resolve any applicable split recorded by the selected publication's frozen study."""
     from hetu_quant.data_research import _read_delivery_file
+
+    if isinstance(source, DailyRef):
+        # A standalone data publication has no preregistered split of its own.
+        # The original signal's independently frozen split still governs evaluations.
+        return {}
 
     split_definitions = []
     for owner, ref, manifest in selected_snapshot_assets(store, source, "calendar"):
@@ -499,8 +1201,7 @@ def _revision_changes(original, revised):
     changes = []
     for code, day in sorted(old.keys() | new.keys()):
         left, right = old.get((code, day), {}), new.get((code, day), {})
-        for field in ("open_raw", "high_raw", "low_raw", "close_raw", "volume_shares", "amount_cny",
-                      "revised_published_at"):
+        for field in _OBSERVATION_REVISION_FIELDS:
             if left.get(field) != right.get(field):
                 changes.append(dict(code=code, date=day, field=field, before=left.get(field), after=right.get(field)))
     old_targets = {row["code"]: row for row in original["target"]["targets"]}

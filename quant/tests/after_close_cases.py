@@ -7,6 +7,7 @@ import json
 from datetime import date
 
 import pandas as pd
+
 from backtest_cases import build_case_store, make_backtest_case
 from fixtures import annotate_actions_coverage
 
@@ -19,7 +20,7 @@ def make_after_close_source(
     change_close=None, missing_cap=False, no_pool=False, denied=None, correction_only=False,
     correction=False, action=None, prior=False, rankings=False, future_close=None, evaluation_split=None,
     rename=None, deny_export=False, daily_allowed_uses=None, amount_change=None,
-    auxiliary_uses=None, suspended_code=None,
+    auxiliary_uses=None, suspended_code=None, missing_observations=(),
 ):
     case = make_backtest_case("history", variant="signal_pool")
     codes = tuple(f"VOL_{n:02d}" for n in range(1, 21))
@@ -56,8 +57,9 @@ def make_after_close_source(
             if perturb and day > str(JAN):
                 close *= 9
             amount = amount_change[1] if amount_change and index == 1 and day == amount_change[0] else 30000000
-            bars.append(dict(code=ticker(code, day), date=day, open_raw=close, high_raw=close,
-                             low_raw=close, close_raw=close, volume_shares=1000 + index, amount_cny=amount))
+            if day != str(bars_through) or code not in missing_observations:
+                bars.append(dict(code=ticker(code, day), date=day, open_raw=close, high_raw=close,
+                                 low_raw=close, close_raw=close, volume_shares=1000 + index, amount_cny=amount))
             statuses.append(dict(code=ticker(code, day), date=day, is_listed=True, is_st=False,
                                  is_suspended=code == suspended_code and day == str(bars_through)))
         for day in ("2023-12-29", str(JAN), "2024-02-29", "2024-04-30", "2024-07-31"):
@@ -202,15 +204,15 @@ def _ranking_facts(codes, days):
     )
 
 
-def make_revision_library(path, *, correction_only=False):
+def make_revision_library(path, *, correction_only=False, original_price=None, revised_price=None):
     from hetu_data.library import publish_library
 
     public_tables = ["daily_bars", "knowledge_evidence", "calendar", "historical_securities", "security_status",
                      "market_cap", "corporate_actions"]
-    store, old = make_after_close_source(path)
+    store, old = make_after_close_source(path, change_close=original_price)
     folder = store.root / "research" / "phase2-lowvol" / "qualification"
     goal = json.loads((folder / "requirements.json").read_text())
-    store, new = make_after_close_source(path, correction=True)
+    store, new = make_after_close_source(path, correction=True, change_close=revised_price)
     rule = dict(root=str(store.root), product_id="test_bt_daily", table="daily_bars",
                 superseded_snapshot_id=old.snapshot_id, selected_snapshot_id=new.snapshot_id,
                 codes=["VOL_01"], start=str(JAN), end=str(JAN), evidence_ref="evidence/revision-link.json")

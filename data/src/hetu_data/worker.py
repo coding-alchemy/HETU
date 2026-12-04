@@ -3,11 +3,12 @@ import hashlib
 import json
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 from hetu_data.catalog import DataTaskStore
 from hetu_data.jobs import JobService
-from hetu_data.locking import worker_lock
+from hetu_data.locking import WorkerBusy, worker_lock
 from hetu_data.store import DataStore
 
 
@@ -139,7 +140,10 @@ def _publish_update_library(data, ledger, definition, result, *, acquisition=Non
 
 
 def run_maintenance_job(job_id, tasks, data):
+    from hetu_data.daily_cutover import require_active_writer
+
     with worker_lock(data.root, reentrant=True):
+        require_active_writer(data.root)
         service = JobService(tasks)
         job = service.get(job_id)
         if tasks.definition_kind(job.definition_id) != "maintenance":
@@ -179,6 +183,9 @@ def run_maintenance_job(job_id, tasks, data):
             def cancelled():
                 return service.get(job_id).state == "cancel_requested"
 
+            from hetu_data.daily_store import daily_state
+
+            daily = daily_state(acquisition)
             while True:
                 result = execute_update(
                     phase, acquisition, ledger, quota_root=data.root, cancelled=cancelled, progress=update_progress,
@@ -188,7 +195,13 @@ def run_maintenance_job(job_id, tasks, data):
                     added[meter] = None if count is None or prior_count is None else prior_count + count
                 result["incremental_usage"] = added
                 result["approved_usage_ledger"] = str(ledger)
-                if "library_ref" in definition:
+                if daily:
+                    from hetu_data.daily_read import pin_daily
+
+                    ref = pin_daily(acquisition)
+                    result["daily_ref"] = {"root": str(ref.root), "root_id": ref.root_id, "sequence": ref.sequence}
+                    result.pop("library_ref", None)
+                elif "library_ref" in definition:
                     try:
                         result["library_ref"] = _publish_update_library(
                             data, ledger, definition, result, acquisition=acquisition,
@@ -197,7 +210,7 @@ def run_maintenance_job(job_id, tasks, data):
                         # The next explicit attempt can retry publication using the successful snapshots.
                         publish("update.json", result)
                         raise
-                if not contracts or cancelled():
+                if daily or not contracts or cancelled():
                     publish("update.json", result)
                     break
                 settings = contracts["maintenance"]
@@ -249,8 +262,11 @@ def run_maintenance_job(job_id, tasks, data):
 
 
 def main(argv: list[str] | None = None) -> int:
+    from hetu_data.daily_cutover import require_active_writer, resolve_active_root
+
     parser = argparse.ArgumentParser(description="HETU 数据 worker")
     parser.add_argument("--root", required=True, help=".hetu/quant 或测试临时根目录")
+    parser.add_argument("--scheduled", action="store_true")
     selected = parser.add_mutually_exclusive_group()
     selected.add_argument(
         "--once",
@@ -259,17 +275,61 @@ def main(argv: list[str] | None = None) -> int:
     )
     selected.add_argument("--job-id", help="只执行指定的持久维护任务")
     args = parser.parse_args(argv)
-    root = Path(args.root)
+    if args.scheduled and args.job_id:
+        parser.error("--scheduled cannot be combined with --job-id")
+    configured_root = Path(args.root)
+    data = DataStore(configured_root)
+    root = data.root
     store = DataTaskStore(root)
-    data = DataStore(root)
     try:
-        with worker_lock(root):
-            if args.job_id:
-                job = run_maintenance_job(args.job_id, store, data)
-                print(json.dumps(dict(job_id=job.job_id, state=job.state, reason=job.reason), ensure_ascii=False))
-                return 0 if job.state == "succeeded" else 2
-            recover_stale_jobs(store, kinds=("maintenance",))
+        if args.job_id:
+            job = run_maintenance_job(args.job_id, store, data)
+            print(json.dumps(dict(job_id=job.job_id, state=job.state, reason=job.reason), ensure_ascii=False))
+            return 0 if job.state == "succeeded" else 2
+        with ExitStack() as scheduler:
+            lock_name = "data-scheduler.lock"
+            if not args.scheduled and configured_root.resolve() == root.resolve():
+                lock_name = "worker.lock"
+            scheduler.enter_context(worker_lock(root, filename=lock_name))
+            checked_minute = None
+            recovered = False
             while True:
+                if resolve_active_root(configured_root).resolve() != root.resolve():
+                    scheduler.close()
+                    data = DataStore(configured_root)
+                    root, store = data.root, DataTaskStore(data.root)
+                    scheduler.enter_context(worker_lock(root, filename="data-scheduler.lock"))
+                    checked_minute, recovered = None, False
+                if not recovered:
+                    try:
+                        with worker_lock(root, reentrant=True):
+                            require_active_writer(root)
+                            recover_stale_jobs(store, kinds=("maintenance",))
+                    except WorkerBusy:
+                        if args.once:
+                            raise
+                        time.sleep(1.0)
+                        continue
+                    recovered = True
+                if args.scheduled:
+                    from datetime import datetime
+
+                    from hetu_data.catalog import CN
+                    from hetu_data.collection_windows import enqueue_windows
+
+                    now = datetime.now(CN)
+                    minute = now.replace(second=0, microsecond=0)
+                    if minute != checked_minute:
+                        try:
+                            enqueued, limitations = enqueue_windows(data, store, now)
+                        except WorkerBusy:
+                            if args.once:
+                                raise
+                            time.sleep(1.0)
+                            continue
+                        print(json.dumps({"window_jobs": [job.job_id for job in enqueued],
+                                          "limitations": limitations}, ensure_ascii=False))
+                        checked_minute = minute
                 pending = queued_job_ids(store, kinds=("maintenance",))
                 if not pending:
                     if args.once:
@@ -277,7 +337,18 @@ def main(argv: list[str] | None = None) -> int:
                     time.sleep(1.0)
                     continue
                 for job_id in pending:
-                    run_maintenance_job(job_id, store, data)
+                    try:
+                        run_maintenance_job(job_id, store, data)
+                    except WorkerBusy:
+                        if args.once:
+                            raise
+                        time.sleep(1.0)
+                        break
+    except PermissionError as error:
+        if resolve_active_root(configured_root).resolve() != root.resolve():
+            return main(argv)
+        print(f"worker 未启动：{error}", file=sys.stderr)
+        return 2
     except (KeyError, ValueError, RuntimeError) as error:
         print(f"worker 未启动：{error}", file=sys.stderr)
         return 2

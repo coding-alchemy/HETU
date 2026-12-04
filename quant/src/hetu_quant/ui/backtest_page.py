@@ -181,7 +181,9 @@ def _render_configuration(root: Path, store, experiments: ExperimentStore) -> No
         st.info("透明市值基准 universe_vw 的周/月机制验证：从合格历史池生成市值权重，"
                 "只证明信号与账户行为，经济结论为 not_evaluated；低波动研究使用正式月频协议。")
         frequency = st.selectbox("调仓规则", ("monthly", "weekly"), key="bt_frequency")
-    snapshots = [snapshot_id for snapshot_id, _ in store._published_manifests()]
+    from hetu_quant.daily_research import local_research_inputs
+
+    snapshots = local_research_inputs(store)
     if not snapshots:
         st.warning("尚无已发布快照，请先在数据页更新或导入。")
         return

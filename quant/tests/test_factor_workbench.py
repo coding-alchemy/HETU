@@ -3,8 +3,9 @@ from dataclasses import replace
 from datetime import date, time
 from pathlib import Path
 
-from hetu_quant.ui import app
 from streamlit.testing.v1 import AppTest
+
+from hetu_quant.ui import app
 
 
 def open_factors(monkeypatch, tmp_path, evidence=None):
@@ -70,6 +71,7 @@ def test_financial_cutoff_can_change_within_observation_day(monkeypatch, tmp_pat
 
 def test_evidence_states(monkeypatch, tmp_path):
     import pytest
+
     from factor_assertions import checked
 
     root = tmp_path / "evidence"
@@ -92,8 +94,9 @@ def test_evidence_states(monkeypatch, tmp_path):
 
 
 def test_local_input_and_no_side_effects(monkeypatch, tmp_path):
-    from factor_cases import example_query, local_fact_source
     from hetu_data.library import publish_library
+
+    from factor_cases import example_query, local_fact_source
     from hetu_quant import backtest, worker
 
     _, document, _ = example_query("earnings_yield")
@@ -252,3 +255,133 @@ def test_workbench_reads_actual_formula_receipt(monkeypatch, tmp_path):
     assert not page.exception
     assert any("test_formula_discriminator[pair_half_life]" in item.value for item in page.json)
     assert any(str(tmp_path) in item.value for item in page.caption)
+
+
+def test_daily_ref_trial_keeps_amount_window_and_evidence(monkeypatch, tmp_path):
+    from datetime import timedelta
+
+    import pytest
+    from hetu_data import DataStore
+    from hetu_data.daily_store import initialize_daily, publish_batch
+
+    root = tmp_path / "data"
+    root.mkdir()
+    policy = {"status": "declared_free", "allowed_uses": ["factor_calculation"]}
+    product = {"fee_class": "free", "permission": policy}
+    (root / "data-products.json").write_text(json.dumps({"products": {"bars": product, "calendar": product}}))
+    store = DataStore(root)
+    initialize_daily(store)
+    cursor = date(2024, 1, 1)
+    sessions = []
+    while len(sessions) < 252:
+        if cursor.weekday() < 5:
+            sessions.append(cursor)
+        cursor += timedelta(days=1)
+    entries = []
+    for index, day in enumerate(sessions, 1):
+        clock = f"{day}T14:59:00+08:00"
+        entries.append({"table": "calendar", "source": "synthetic-calendar", "values": {
+            "product_id": "calendar", "date": str(day), "available_at": clock, "is_trading_day": True,
+        }})
+        for code in ("A.SH", "B.SH", "C.SH"):
+            if code == "B.SH" and index == 192:
+                continue
+            entries.append({"table": "daily_bars", "source": "synthetic-bars", "values": {
+                "product_id": "bars", "date": str(day), "available_at": clock, "code": code,
+                "amount_cny": 0 if code == "C.SH" and index == 252 else index * 100,
+                "amount_cny_unit": "元", "amount_cny_currency": "CNY",
+            }})
+    publish_batch(store, operation_id="window", records=entries, originals=(), coverage=())
+    page = open_factors(monkeypatch, tmp_path)
+    page.selectbox(key="factor_id").set_value("traded_amount").run()
+    page.selectbox(key="factor_source_traded_amount").set_value("按日数据").run()
+    page.text_input(key="factor_subjects_traded_amount").set_value("A.SH B.SH C.SH")
+    page.date_input(key="factor_date_traded_amount").set_value(sessions[-1])
+    for window, expected in ((60, 22250), (252, 12650)):
+        parameters = page.text_area(key="factor_parameters_traded_amount_默认")
+        parameters.set_value(json.dumps({"mode": "mean", "window": window})).run()
+        page.button(key="factor_compute").click().run()
+        assert not page.exception
+        result = page.session_state["factor_result"][1]
+        assert result is not None
+        assert result.rows[0]["value"] == expected
+        assert len(result.rows[0]["inputs"]) == window
+        assert result.rows[0]["inputs"][-1]["field_evidence"]["amount_cny"]["unit"] == "元"
+        expected_subjects = ["A.SH", "B.SH", "C.SH"] if window == 60 else ["A.SH", "C.SH"]
+        assert [row["subject"] for row in result.rows] == expected_subjects
+        assert result.rows[-1]["value"] == pytest.approx(expected - 25200 / window)
+        if window == 252:
+            assert any(gap["subject"] == "B.SH" and gap["period"] == str(sessions[191]) for gap in result.gaps)
+    previous = page.session_state["factor_result"][1]
+    page.selectbox(key="daily_factor_input_subject").set_value(1).run()
+    page.button(key="daily_factor_evidence").click().run()
+    assert not page.exception
+    items = [json.loads(node.value) for node in page.json]
+    detail = next(item for item in items if isinstance(item, dict) and item.get("subject") == "C.SH")
+    assert detail["inputs"][-1]["amount_cny"] == 0
+    assert detail["inputs"][-1]["field_evidence"]["amount_cny"]["sources"][0]["product_id"] == "bars"
+    revision = {"table": "daily_bars", "source": "additional-original", "values": {
+        "product_id": "bars", "date": str(sessions[-1]), "available_at": f"{sessions[-1]}T14:59:00+08:00",
+        "code": "A.SH", "amount_cny": 50000, "amount_cny_unit": "元", "amount_cny_currency": "CNY",
+    }}
+    publish_batch(store, operation_id="late-intake", records=[revision], originals=(), coverage=())
+    page.run()
+    assert any(12650 in frame.value["读数"].astype(float).tolist() for frame in page.dataframe if "读数" in frame.value)
+    assert page.session_state["factor_result"][1] == previous
+    policy["allowed_fields"] = ["code", "date", "is_trading_day"]
+    (root / "data-products.json").write_text(json.dumps({"products": {"bars": product, "calendar": product}}))
+    page.run()
+    values = [value for frame in page.dataframe if "读数" in frame.value for value in frame.value["读数"].astype(float)]
+    assert 12650 not in values
+    assert page.session_state["factor_result"][1] == previous
+
+
+def test_daily_ref_momentum_uses_declared_native_quotes(monkeypatch, tmp_path):
+    import pytest
+    from hetu_data import DataStore
+    from hetu_data.daily_store import initialize_daily, publish_batch
+
+    root = tmp_path / "data"
+    root.mkdir()
+    policy = {"status": "declared_free", "allowed_uses": ["factor_calculation"]}
+    product = {"fee_class": "free", "permission": policy}
+    (root / "data-products.json").write_text(json.dumps({"products": {"bars": product, "calendar": product}}))
+    store = DataStore(root)
+    initialize_daily(store)
+    observations = []
+    for day, close in (("2024-01-30", 10), ("2024-01-31", 12)):
+        observations.append({"table": "calendar", "values": {"date": day, "product_id": "calendar",
+            "is_trading_day": True, "available_at": "2024-01-29T12:00:00+08:00"}})
+        observations.append({"table": "daily_bars", "values": {"code": "A.SH", "date": day, "product_id": "bars",
+            "available_at": f"{day}T14:59:00+08:00", "close_raw": close, "close_price_return": close}})
+    publish_batch(store, operation_id="two-quotes", records=observations, originals=(), coverage=())
+    page = open_factors(monkeypatch, tmp_path)
+    page.selectbox(key="factor_id").set_value("price_momentum").run()
+    page.selectbox(key="factor_source_price_momentum").set_value("按日数据").run()
+    page.text_input(key="factor_subjects_price_momentum").set_value("A.SH")
+    page.date_input(key="factor_date_price_momentum").set_value(date(2024, 1, 31))
+    parameters = page.text_area(key="factor_parameters_price_momentum_默认")
+    parameters.set_value(json.dumps({"window": 1, "skip": 0})).run()
+    page.button(key="factor_compute").click().run()
+    assert not page.exception
+    assert page.dataframe[0].value.iloc[0]["读数"] == "20%"
+    result = page.session_state["factor_result"][1]
+    assert [row["value"] for row in result.rows] == [pytest.approx(0.2)]
+    assert [row["date"] for row in result.rows[0]["inputs"]] == ["2024-01-30", "2024-01-31"]
+
+    products = {"bars": product, "calendar": product, "cn_sz_archive_calendar": product}
+    (root / "data-products.json").write_text(json.dumps({"products": products}))
+    publish_batch(store, operation_id="shenzhen-closed", originals=(), coverage=(), records=[{
+        "table": "calendar", "values": {"date": "2024-01-31", "product_id": "cn_sz_archive_calendar",
+                                        "is_trading_day": False, "available_at": "2024-01-29T12:00:00+08:00"},
+    }])
+    page.run().button(key="factor_compute").click().run()
+    assert not page.exception
+    assert page.dataframe[0].value.iloc[0]["读数"] == "20%"
+    products["calendar"] = {**product, "permission": {**policy, "allowed_fields": ["date"]}}
+    (root / "data-products.json").write_text(json.dumps({"products": products}))
+    page.run()
+    assert not page.exception
+    assert all("读数" not in frame.value for frame in page.dataframe)
+    assert any("许可" in frame.value.get("field", ()).tolist()
+               for frame in page.dataframe if "field" in frame.value)

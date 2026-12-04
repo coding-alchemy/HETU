@@ -10,17 +10,21 @@ _guard = threading.Lock()
 _owners = {}
 
 
+class WorkerBusy(RuntimeError):
+    """Another process or thread holds this particular lock."""
+
+
 @contextmanager
-def worker_lock(root: Path, *, reentrant: bool = False):
+def worker_lock(root: Path, *, reentrant: bool = False, filename: str = "worker.lock"):
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=True)
-    path = root / "worker.lock"
+    path = root / filename
     owner = (os.getpid(), threading.get_ident())
     with _guard:
-        state = _owners.get(root)
+        state = _owners.get(path)
         if state is not None:
             if not reentrant or state[0] != owner:
-                raise RuntimeError(f"another worker holds the lock at {path}")
+                raise WorkerBusy(f"another worker holds the lock at {path}")
             state[1] += 1
         else:
             handle = open(path, "a+b")
@@ -28,15 +32,15 @@ def worker_lock(root: Path, *, reentrant: bool = False):
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 handle.close()
-                raise RuntimeError(f"another worker holds the lock at {path}") from None
+                raise WorkerBusy(f"another worker holds the lock at {path}") from None
             state = [owner, 1, handle]
-            _owners[root] = state
+            _owners[path] = state
     try:
         yield path
     finally:
         with _guard:
             state[1] -= 1
             if state[1] == 0:
-                del _owners[root]
+                del _owners[path]
                 fcntl.flock(state[2].fileno(), fcntl.LOCK_UN)
                 state[2].close()

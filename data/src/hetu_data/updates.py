@@ -113,6 +113,28 @@ def _read_events(ledger):
     return [json.loads(line) for line in ledger.read_text().splitlines()] if ledger.exists() else []
 
 
+def _uncertain_attempts(events):
+    from collections import Counter
+
+    balance, identities = Counter(), {}
+    for event in events:
+        kind = event["type"]
+        if kind not in {"started", "failed", "completed", "quota_paused"}:
+            continue
+        segment = event["segment"]
+        key = json.dumps(segment, sort_keys=True)
+        identities[key] = segment
+        balance[key] += 1 if kind == "started" else -1
+    return [identities[key] for key, count in balance.items() if count > 0]
+
+
+def _overlaps_segment(first, second):
+    if (first["product_id"] != second["product_id"] or first["start"] > second["end"]
+            or second["start"] > first["end"]):
+        return False
+    return not first["codes"] or not second["codes"] or not set(first["codes"]).isdisjoint(second["codes"])
+
+
 def _data_fee(contracts):
     # Only an explicit no-additional-fee contract can be aggregated without pricing assumptions.
     return 0 if type(contracts.get("new_data_fee_cny")) in (int, float) and contracts["new_data_fee_cny"] == 0 else None
@@ -199,7 +221,8 @@ def _write(ledger, event):
 
 def _segment_identity(segment):
     identity = {key: segment[key] for key in ("product_id", "codes", "start", "end", "refresh")}
-    identity.update({key: segment[key] for key in ("local_cross_section_codes", "revision_target") if key in segment})
+    context = ("local_cross_section_codes", "revision_target", "collection_window")
+    identity.update({key: segment[key] for key in context if key in segment})
     return identity
 
 
@@ -269,8 +292,33 @@ def validate_update_plan(plan):
 
 
 def execute_update(plan, store, ledger: Path, *, cancelled, progress, quota_root=None):
+    from hetu_data.daily_store import commit_collected, daily_state, operation_receipt, recover_pending
+
+    if not daily_state(store):
+        return _execute_update(plan, store, ledger, cancelled=cancelled, progress=progress, quota_root=quota_root)
     quota_root = Path(quota_root) if quota_root is not None else store.root
     with worker_lock(quota_root, reentrant=True), worker_lock(store.root, reentrant=True):
+        recover_pending(store)
+        store._collect_daily = True
+        try:
+            result = _execute_update(plan, store, ledger, cancelled=cancelled, progress=progress, quota_root=quota_root)
+            identities = [_segment_identity(segment) for segment in plan["segments"]]
+            operations = [event["snapshot_id"] for event in _read_events(ledger)
+                          if event["type"] == "completed" and event["segment"] in identities]
+            if collected := commit_collected(store, operations):
+                receipt = operation_receipt(store, collected)
+                result["daily_publication"] = {"operation": collected.snapshot_id, "days": receipt["days"]}
+        finally:
+            store._collect_daily = False
+        return result
+
+
+def _execute_update(plan, store, ledger: Path, *, cancelled, progress, quota_root=None):
+    from hetu_data.daily_cutover import require_active_writer
+
+    quota_root = Path(quota_root) if quota_root is not None else store.root
+    with worker_lock(quota_root, reentrant=True), worker_lock(store.root, reentrant=True):
+        require_active_writer(store.root)
         validate_update_plan(plan)
         if plan["unresolved"] or not plan.get("limits", {}).get("approved_scope_ref"):
             raise ValueError("unresolved contract or missing scope approval")
@@ -291,6 +339,7 @@ def execute_update(plan, store, ledger: Path, *, cancelled, progress, quota_root
                     usage[name] += amount
         initial_usage = dict(usage)
         completed = [e["segment"] for e in events if e["type"] == "completed"]
+        held = _uncertain_attempts(events) if any("collection_window" in item for item in plan["segments"]) else ()
         snapshots = [e["snapshot_id"] for e in events if e["type"] == "completed"]
         failures, pending = [], []
         stop_reason = resume_after = None
@@ -314,6 +363,12 @@ def execute_update(plan, store, ledger: Path, *, cancelled, progress, quota_root
             identity = _segment_identity(segment)
             local_scope = segment.get("local_cross_section_codes")
             if identity in completed:
+                continue
+            if "collection_window" in identity and any(
+                prior != identity and _overlaps_segment(prior, identity) for prior in held
+            ):
+                stop_reason = stop_reason or "uncertain"
+                pending.append({**identity, "reason": "an overlapping source attempt remains uncertain"})
                 continue
             if stop_reason in {"daily_limit", "batch_limit", "cancelled"}:
                 pending.append({**identity, "reason": stop_reason})

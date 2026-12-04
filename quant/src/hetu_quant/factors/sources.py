@@ -1,6 +1,7 @@
 """Cutoff and use checks before factor formulas receive input."""
 
 import json
+import re
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from functools import cache
@@ -10,6 +11,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import pandas as pd
+from hetu_data.archive import _archive_calendar_market, _uses_sz_calendar
 from hetu_data.library import _read_close_attestations, load_library, selected_snapshot_assets
 
 from hetu_quant.backtest_data import _permission_sources, _purpose_allowed
@@ -113,6 +115,7 @@ def _fact_key(row):
 
 
 _PROVENANCE_KEYS = {
+    "_daily_witnesses",
     "announcement_ref",
     "available_at",
     "observed_at",
@@ -1033,18 +1036,20 @@ def _proof_fields(owner, ref, manifest, table, fields):
         return {}
     proof = owner.read_table(ref, "knowledge_evidence")
     proof = proof[proof.table_name.eq(table)]
-    originals, result = {}, {}
+    registrations, result = defaultdict(list), {}
     for row in proof.itertuples(index=False):
         if str(row.verified).lower() not in ("true", "1") or (
             fields and str(row.record_key).split("|")[-1] not in fields
         ):
             continue
-        ref_key = row.evidence_ref, row.sha256
-        if ref_key not in originals:
-            originals[ref_key] = _read_close_attestations(owner, *ref_key)
-        for original in originals[ref_key].get((row.record_key, row.revision_id), ()):
-            if _same_public_instant(original.get("published_at"), row.published_at):
-                result.setdefault(row.record_key, []).append((row, original))
+        registrations[row.evidence_ref, row.sha256].append(row)
+    for reference, rows in registrations.items():
+        versions = {(row.record_key, row.revision_id) for row in rows}
+        originals = _read_close_attestations(owner, *reference, record_versions=versions)
+        for row in rows:
+            for original in originals.get((row.record_key, row.revision_id), ()):
+                if _same_public_instant(original.get("published_at"), row.published_at):
+                    result.setdefault(row.record_key, []).append((row, original))
     return result
 
 
@@ -1285,7 +1290,10 @@ def _native_records(table, frame, fields, proofs, *, owner, products):
             accepted = {}
             cash_quotes = defaultdict(list)
             financial_quotes = defaultdict(lambda: defaultdict(list))
+            daily_fields = row.get("_daily_fields")
             for field in fields:
+                if daily_fields is not None and field not in daily_fields:
+                    continue
                 key = f"{scope}|{coordinate}|{field}"
                 for proof, original in proofs.get(key, ()):
                     raw = row.get(field)
@@ -1308,13 +1316,19 @@ def _native_records(table, frame, fields, proofs, *, owner, products):
                         continue
                     version = proof.revision_id, proof.published_at, str(proof.supersedes)
                     verified = accepted.setdefault(version, {})
+                    original_id = id(original)
+                    if daily_fields is not None:
+                        witnesses = [*original["_daily_witnesses"], *daily_fields[field]]
+                        verified.setdefault("_daily_witnesses", []).extend(witnesses)
+                        original = dict(original, _daily_witnesses=witnesses)
                     if cash:
-                        observed_cash.add(id(original))
+                        observed_cash.add(original_id)
                         cash_quotes[version].append(_native_cash_quote(proof, original, raw, observed_at, matched))
                     else:
-                        verified.update({field: supplied, "evidence_ref": proof.evidence_ref})
+                        verified.update({field: supplied, "evidence_ref": proof.evidence_ref,
+                                         "registration_product_id": proof.product_id})
                         if financial:
-                            observed_financial.add(id(original))
+                            observed_financial.add(original_id)
                             observation = {} if matched else dict(
                                 matched=False, observed_at=observed_at, observed_value=raw,
                                 observed_source_ref=row["source_ref"],
@@ -1322,6 +1336,8 @@ def _native_records(table, frame, fields, proofs, *, owner, products):
                             financial_quotes[version][field].append(_native_financial_quote(
                                 proof, original, **observation,
                             ))
+                        elif daily_fields is not None and table == "market_cap":
+                            verified.setdefault("field_evidence", {})[field] = _native_financial_quote(proof, original)
             for (revision, stamp, earlier), verified in accepted.items():
                 metadata = {
                     key: row.get(key)
@@ -1372,28 +1388,8 @@ def _supplementary_in_scope(owner, product_id, raw):
         code not in grant.get("codes", ()) or code.rsplit(".", 1)[-1] not in grant.get("markets", ()) for code in codes
     ):
         return False
-    coordinates = [
-        raw[field]
-        for field in (
-            "date",
-            "ex_date",
-            "effective_date",
-            "period",
-            "start",
-            "end",
-            "valid_from",
-            "valid_to",
-            "origin_date",
-        )
-        if raw.get(field)
-    ]
-    if not coordinates:
-        return False
-    try:
-        dates = [date.fromisoformat(str(value)).isoformat() for value in coordinates]
-    except ValueError:
-        return False
-    return all(grant.get("start", "~") <= day <= grant.get("end", "") for day in dates)
+    days = _business_days(raw)
+    return bool(days) and all(day and grant.get("start", "~") <= day <= grant.get("end", "") for day in days)
 
 
 _SECTOR_FACTORS = {
@@ -1833,12 +1829,210 @@ def first_disclosures(facts, request, code):
     return selected
 
 
+_BUSINESS_DATES = (
+    "date", "ex_date", "effective_date", "period", "report_period", "period_end",
+    "start", "end", "valid_from", "valid_to", "origin_date",
+)
+
+
+def _business_day(value, *, quarter=False):
+    if quarter and re.fullmatch(r"[0-9]{4}Q[1-4]", str(value)):
+        return pd.Period(value, freq="Q").end_time.date().isoformat()
+    return iso_day(value)
+
+def _business_days(row):
+    return [
+        _business_day(row[field], quarter=field in ("period", "report_period"))
+        for field in _BUSINESS_DATES if row.get(field)
+    ]
+
+def _registration_in_scope(owner, product, table, key):
+    if owner.product(product).get("fee_class") != "paid":
+        return True
+    parts = str(key).split("|", 2) if table.startswith("factor_input.") else str(key).split("|")
+    if len(parts) != 3:
+        return False
+    if table.startswith("factor_input."):
+        registered_table, code, _ = parts
+        grant = owner._grant(product) or {}
+        # The last component identifies the registration, not its business date.
+        # _supplementary verifies all business dates on the matched original.
+        return (
+            table == f"factor_input.{registered_table}"
+            and code in grant.get("codes", ())
+            and code.rsplit(".", 1)[-1] in grant.get("markets", ())
+        )
+    code, day, _ = parts
+    day = _business_day(day, quarter=table == "financial_reports")
+    return bool(day) and _supplementary_in_scope(owner, product, {"code": code, "date": day})
+
+def _project_supplementary(value, allowed):
+    metadata = {*_BUSINESS_DATES, *_PROVENANCE_KEYS, "code", "member"}
+    fact = {key: item for key, item in value.items() if key in metadata or key in allowed}
+    for name in ("field_evidence", "_conflicts", "_revision_cycles"):
+        if name in fact:
+            fact[name] = {key: item for key, item in fact[name].items() if key in allowed}
+    return fact
+
+def _permission_fields(owner, manifest, table, product_id):
+    sources, permission = _permission_sources(owner, manifest, table, product_id)
+    policy = owner.product(product_id).get("permission") or {}
+    bounds = [
+        set(value) if isinstance(value, (list, tuple)) else set()
+        for entry in (permission, policy, *sources)
+        if "allowed_fields" in entry
+        for value in (entry["allowed_fields"],)
+    ]
+    return set.intersection(*bounds) if bounds else None
+
+def _daily_window_size(request):
+    if request.factor_id == "traded_amount":
+        return 1 if request.parameters["mode"] == "daily" else request.parameters["window"]
+    params = request.parameters
+    size = max(
+        (
+            value
+            for key, value in params.items()
+            if type(value) is int and ("window" in key or key in ("skip", "lookback", "short", "long"))
+        ),
+        default=1,
+    )
+    if params.get("exposure_benchmark"):
+        size = max(size, params.get("beta_window", 60))
+    if request.factor_id in (
+        "price_momentum",
+        "absolute_momentum",
+        "risk_adjusted_momentum",
+        "relative_strength",
+        "short_reversal",
+        "etf_dual_momentum",
+    ):
+        size = max(size, params["window"] + params.get("skip", 0))
+    count = size + 1
+    if request.factor_id in ("pair_hedge_beta", "pair_cointegration", "pair_half_life"):
+        count = params["window"]
+    elif request.factor_id == "pair_beta_drift":
+        count = 2 * params["window"]
+    elif request.factor_id == "pair_extreme_spread":
+        count = params["window"] + params["lookback"]
+    return count
+
+def calendar_market(code):
+    suffix = code.rsplit(".", 1)[-1]
+    return suffix if suffix in ("SH", "SZ", "BJ") else None
+
+def calendar_witnesses(rows, market=None, *, calendar_id=None):
+    """Pair each day with the original statements applicable to the requested market or calendar."""
+    common, shenzhen, market_rows = defaultdict(list), defaultdict(list), defaultdict(list)
+    scope = market or calendar_id
+    for row in rows:
+        if daily_market := row.get("_daily_market"):
+            if scope == daily_market:
+                market_rows[row["date"]].append(row)
+            continue
+        product_market = _archive_calendar_market(row.get("product_id"))
+        if product_market:
+            if scope == product_market:
+                shenzhen[row["date"]].append(row)
+            continue
+        if calendar_id and row.get("calendar_id"):
+            if row["calendar_id"] != calendar_id:
+                continue
+        elif scope and row.get("market") not in (None, "", scope):
+            continue
+        common[row["date"]].append(row)
+    return {
+        day: market_rows[day] if day in market_rows else (
+            shenzhen[day] if _uses_sz_calendar(scope, {row.get("is_trading_day") for row in shenzhen[day]})
+            else common.get(day, [])
+        )
+        for day in common.keys() | shenzhen.keys() | market_rows.keys()
+    }
+
+def applicable_sector_proxies(rows, request, code):
+    when = str(request.trade_date)
+    return [row for row in rows if row.get("code") == code and (row.get("date") or "") <= when
+            and (row.get("valid_from") or "9999") <= when <= (row.get("valid_to") or "9999")]
+
+def quote_subject(rows, request, code):
+    proxies = applicable_sector_proxies(rows, request, code)
+    if len(proxies) != 1:
+        return code
+    proxy = proxies[0]
+    if proxy.get("kind") in ("etf", "index"):
+        return proxy.get("symbol") or code
+    return code
+
+def open_calendar_days(calendar):
+    return {day for day, rows in calendar.items() if {row.get("is_trading_day") for row in rows} == {True}}
+
+def _registered_supplementary_value(owner, table, proof, original):
+    raw = original.get("value")
+    if not isinstance(raw, dict) or not raw.get("code") or not raw.get("source_ref"):
+        return None
+    if (
+        original.get("product_id") != proof.product_id
+        or original.get("record_key") != f"{table}|{raw['code']}|{raw.get('coordinate', '')}"
+        or not _same_public_instant(raw.get("available_at", proof.published_at), proof.published_at)
+        or not _supplementary_in_scope(owner, proof.product_id, raw)
+    ):
+        return None
+    return raw
+
+def _supplementary_fact(raw, proof, owner, source_id):
+    data_fields = raw.keys() - {*_BUSINESS_DATES, *_PROVENANCE_KEYS, "code", "member"}
+    return dict(
+        raw,
+        _workbench_fields=tuple(sorted(data_fields)),
+        fact_key=proof.record_key,
+        available_at=raw.get("available_at", proof.published_at),
+        revision_id=proof.revision_id,
+        supersedes=str(proof.supersedes),
+        evidence_ref=proof.evidence_ref,
+        snapshot_id=source_id,
+        source_root=str(owner.root.resolve()),
+        product_id=proof.product_id,
+        registration_product_id=proof.product_id,
+    )
+
+
+def daily_storage_start(request, calendar, *, proxies=()):
+    params = request.parameters
+    if request.factor_id == "traded_amount" and params["mode"] == "daily":
+        return request.trade_date
+    if request.factor_id == "low_volatility_36m":
+        return (pd.Timestamp(request.trade_date) - pd.DateOffset(months=37)).date()
+    if request.factor_id in ("post_announcement_drift", "sector_rotation_score"):
+        return date(1990, 1, 1)
+    if params.get("months"):
+        return (pd.Timestamp(request.trade_date) - pd.DateOffset(months=params["months"])).date() - timedelta(days=15)
+    count = _daily_window_size(request)
+    observation = str(request.trade_date)
+    subjects = request.subjects
+    benchmark = params.get("benchmark")
+    if benchmark and request.factor_id in ("market_beta", "residual_volatility", "relative_strength"):
+        subjects = (*subjects, quote_subject(proxies, request, benchmark))
+    calendars = [open_calendar_days(calendar_witnesses(calendar, market))
+                 for market in {calendar_market(code) for code in subjects}]
+    if request.factor_id.startswith("pair_") and calendars:
+        calendars = [set.intersection(*calendars)]
+    starts = []
+    for days in calendars:
+        dated = sorted(day for day in days if day <= observation
+                       and not (request.factor_id == "pair_hedge_beta" and day == observation))
+        starts.append(date.fromisoformat(dated[-min(len(dated), count)]) if dated
+                      else request.trade_date - timedelta(days=count * 3))
+    return min(starts, default=request.trade_date - timedelta(days=count * 3))
+
+
 def known_records(facts, table, request, code):
+    if historical := getattr(facts, "historical", None):
+        return historical(table, request, code)
     if table not in facts.versions:
         return facts.records(table, code)
     versions = facts.versions[table]
     if table == "daily_bars":
-        versions = _join_daily(versions, request.cutoff)
+        versions = _join_daily(versions, request.cutoff, facts.daily_revision_selections)
     return [
         row
         for row in select_versions(versions, request.cutoff, table=table)
@@ -1854,5 +2048,11 @@ def read_facts(store, source, definition, request):
         _link_legacy_teaching_revisions(versions, request.cutoff)
         tables = _selected_tables(versions, request)
         return FactorFacts(tables, label, versions=versions)
+    from hetu_data.models import DailyRef
+
+    if isinstance(source, DailyRef):
+        from .daily_inputs import daily_factor_inputs
+
+        return daily_factor_inputs(store, source, definition, request)
     label = dict(nature="本地已发布", id=getattr(source, "snapshot_id", getattr(source, "library_id", "")))
     return _local(store, source, definition, request, label)

@@ -471,3 +471,327 @@ def test_shared_owner_product_configuration_survives_restore(tmp_path, repositor
     query = query_library(DataStore(destination), LibraryRef(second.library_id, destination),
                           codes=CODES, start=END, end=END)
     assert "suspended" in query["gaps"].reason.tolist()
+
+
+def test_daily_restore_offline_with_ledgers_and_scoped_ref(tmp_path, repository):
+    from hetu_data.daily_read import pin_daily, read_daily_facts
+    from hetu_data.daily_store import initialize_daily, publish_batch
+    from hetu_data.models import SnapshotRef
+
+    source = tmp_path / "daily-root"
+    source.mkdir()
+    policy = {
+        "status": "declared_free", "allowed_uses": ["daily_archive"],
+        "allowed_operations": ["read", "backup"], "allowed_fields": ["code", "date", "close_raw", "available_at"],
+    }
+    products = {"quotes": {"fee_class": "free", "permission": policy}}
+    (source / "data-products.json").write_text(json.dumps({"products": products}))
+    store = DataStore(source)
+    initialize_daily(store)
+
+    def append(operation, value, revision, replaces=None):
+        return publish_batch(store, operation_id=operation, originals=(), coverage=(), records=[{
+            "table": "daily_bars", "coordinate": "A", "source": "fixture",
+            "revision_id": revision, "supersedes": replaces,
+            "values": {"code": "SYNTH.SH", "date": "2026-01-05", "close_raw": value,
+                       "product_id": "quotes", "amount_cny": 32100, "source_ref": "restricted-original-path",
+                       "available_at": "2026-01-05T14:55:00+08:00" if not replaces else "2026-01-07T14:55:00+08:00"},
+        }])
+
+    append("old-member", 10, "old")
+    append("amendment", 12, "new", "old")
+    ledger = source / "updates/approved-usage/fixture/usage.jsonl"
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text('{"usage":{"provider_fetch":1}}\n')
+    plan = tmp_path / "daily-plan.json"
+    args = ["--root", str(source)]
+    assert main(["backup", "plan", *args, "--repository", str(repository), "--output", str(plan)]) == 0
+    append("beyond-pin", 19, "later", "new")
+    ledger.write_text(ledger.read_text() + '{"usage":{"provider_fetch":1}}\n')
+    assert main(["backup", "run", *args, "--plan", str(plan)]) == 0
+    point = json.loads(plan.read_text())["point"]
+    source.rename(tmp_path / "disabled")
+    destination = tmp_path / "restored"
+    location = ["--repository", str(repository), "--point", point]
+    assert main(["backup", "verify", *location]) == 0
+    assert main(["backup", "restore", *location, "--destination", str(destination)]) == 0
+    recovered = DataStore(destination)
+    result = read_daily_facts(
+        recovered, pin_daily(recovered), "daily_bars", start=START, end=START, codes=("SYNTH.SH",),
+        columns=("close_raw", "amount_cny", "source_ref"), purpose="daily_archive",
+    )
+    assert result["rows"]["close_raw"].tolist() == [12]
+    assert result["rows"]["amount_cny"].isna().all()
+    assert result["rows"]["source_ref"].isna().all()
+    assert recovered.read_table(SnapshotRef("old-member", destination), "daily_bars").close_raw.tolist() == [10]
+    assert (destination / ledger.relative_to(source)).read_text() == '{"usage":{"provider_fetch":1}}\n'
+    from datetime import datetime
+
+    from hetu_data.catalog import CN
+
+    historical = read_daily_facts(
+        recovered, pin_daily(recovered), "daily_bars", start=START, end=START, codes=("SYNTH.SH",),
+        columns=("close_raw",), purpose="daily_archive", as_of=datetime(2026, 1, 5, 15, tzinfo=CN),
+    )
+    assert historical["rows"].close_raw.tolist() == [10]
+    import pyarrow.parquet as pq
+
+    data = pq.read_table(next(destination.glob("days/*/*/*.parquet"))).to_pylist()
+    assert all(row["daily_bars"]["amount_cny"] is None for row in data)
+    assert all(row["daily_bars"]["source_ref"] is None for row in data)
+
+
+def test_daily_incremental_backup_revisits_historical_day(tmp_path, repository, monkeypatch):
+    import pyarrow.parquet as pq
+
+    from hetu_data.daily_read import pin_daily, read_daily_facts
+    from hetu_data.daily_store import initialize_daily, publish_batch
+
+    root = tmp_path / "daily"
+    root.mkdir()
+    config = root / "data-products.json"
+    policy = {"status": "declared_free", "allowed_uses": ["daily_archive", "factor_calculation"],
+              "allowed_operations": ["read", "backup"]}
+    document = {"products": {"quotes": {"fee_class": "free", "permission": dict(policy)},
+                             "variable": {"fee_class": "free", "permission": policy}}}
+    config.write_text(json.dumps(document))
+    store = DataStore(root)
+    initialize_daily(store)
+
+    def add(day, value, rev, previous=None, product="quotes"):
+        return publish_batch(store, operation_id=f"{day}-{rev}", originals=(), coverage=(), records=[{
+            "table": "daily_bars", "source": "synthetic", "coordinate": str(day),
+            "revision_id": rev, "supersedes": previous,
+            "values": {"product_id": product, "code": "SYNTH.SH", "date": str(day),
+                       "close_raw": value, "amount_cny": 32100},
+        }])
+
+    writes = []
+    write_table = pq.write_table
+
+    def record_backup_write(table, where, *args, **kwargs):
+        result = write_table(table, where, *args, **kwargs)
+        if isinstance(where, (str, Path)):
+            path = Path(where)
+            if path.is_relative_to(root / "updates/packed-backup-plans"):
+                writes.append((path.stem, path.stat().st_size))
+        return result
+
+    monkeypatch.setattr(pq, "write_table", record_backup_write)
+    unchanged_day = date(2026, 1, 4)
+    add(START, 10, "v1")
+    add(unchanged_day, 15, "v1")
+    add(END, 11, "v1", product="variable")
+    first = backup(store, repository, tmp_path / "first.json")
+    assert sorted(day for day, _ in writes) == sorted(map(str, (START, unchanged_day, END)))
+    writes.clear()
+    assert not list((root / "updates/packed-backup-plans").glob("*-daily/days/*/*/*.parquet"))
+    unchanged = backup(store, repository, tmp_path / "unchanged.json")
+    assert writes == []
+    assert unchanged["recovery_point"] != first["recovery_point"]
+    assert not list((root / "updates/packed-backup-plans").glob("*-*/days/*/*/*.parquet"))
+    add(START, 12, "v2", "v1")
+    publish_batch(store, operation_id="later-qualified-coordinate", originals=(), coverage=(), records=[{
+        "table": "daily_bars", "source": "synthetic independent feed", "coordinate": "additional close basis",
+        "values": {"product_id": "quotes", "code": "SYNTH.SH", "date": str(START), "close_price_return": 14},
+    }])
+    plan = tmp_path / "next.json"
+    from hetu_data import packed_backup
+    from hetu_data.packed_backup import (
+        execute_packed_backup,
+        plan_packed_backup,
+        restore_packed_backup,
+        verify_packed_backup,
+    )
+
+    plan_packed_backup(store, repository, output=plan)
+    policy["allowed_fields"] = ["code", "date", "close_raw"]
+    policy["allowed_uses"] = ["daily_archive"]
+    config.write_text(json.dumps(document))
+
+    def interrupt(*_args):
+        raise OSError("synthetic pack interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(packed_backup, "_write_pack", interrupt)
+        with pytest.raises(OSError, match="synthetic pack interruption"):
+            execute_packed_backup(store, plan)
+    assert sorted(day for day, _ in writes) == sorted(map(str, (START, END)))
+    assert not list((root / "updates/packed-backup-plans").glob("*-run-*"))
+    assert verify_packed_backup(repository, first["recovery_point"])["recovery_point"] == first["recovery_point"]
+    assert len(list((repository / "points").iterdir())) == 2
+    writes.clear()
+    second = execute_packed_backup(store, plan)
+    assert [day for day, _ in writes] == [str(END)]
+    assert not list((root / "updates/packed-backup-plans").glob("*-*/days/*/*/*.parquet"))
+    assert execute_packed_backup(store, plan)["recovery_point"] == second["recovery_point"]
+    assert len(list((repository / "points").iterdir())) == 3
+    root.rename(tmp_path / "offline-source")
+
+    def recovered(point, folder, purpose="daily_archive"):
+        dest = tmp_path / folder
+        restore_packed_backup(repository, point["recovery_point"], dest)
+        restored = DataStore(dest)
+        return read_daily_facts(
+            restored, pin_daily(restored), "daily_bars", codes=("SYNTH.SH",), start=unchanged_day, end=END,
+            columns=("close_raw", "amount_cny", "date"), purpose=purpose,
+        )["rows"]
+
+    older = recovered(first, "first")
+    assert older["close_raw"].tolist() == [15, 10, 11]
+    assert older["amount_cny"].tolist() == [32100, 32100, 32100]
+    assert recovered(unchanged, "unchanged").equals(older)
+    latest = recovered(second, "second")
+    assert latest["close_raw"].tolist() == [15, 12, 11]
+    assert latest["amount_cny"].iloc[:2].tolist() == [32100, 32100]
+    assert latest["amount_cny"].iloc[2:].isna().all()
+    factor_inputs = recovered(second, "factor-inputs", purpose="factor_calculation")
+    assert factor_inputs.close_raw.dropna().tolist() == [15, 12]
+
+
+@pytest.mark.parametrize("narrow_before_run", [False, True])
+def test_daily_backup_keeps_only_whole_originals_still_authorized(tmp_path, repository, narrow_before_run):
+    from hetu_data.daily_read import pin_daily, read_daily_facts, read_daily_original
+    from hetu_data.daily_store import initialize_daily
+    from hetu_data.packed_backup import execute_packed_backup, plan_packed_backup, restore_packed_backup
+
+    root = tmp_path / "daily"
+    root.mkdir()
+    policy = {"status": "declared_free", "allowed_uses": ["daily_archive"],
+              "allowed_operations": ["read", "import", "backup", "evidence"]}
+    config = {"products": {"fixture": {"kind": "market", "provider": "local_file",
+                                       "fee_class": "free", "tables": ["daily_bars"], "permission": policy}}}
+    config_path = root / "data-products.json"
+    config_path.write_text(json.dumps(config))
+    original = tmp_path / "file.csv"
+    original.write_text(f"date,code,close_raw,amount_cny\n{START},SYNTH.SH,10,555\n")
+    manifest = tmp_path / "import.json"
+    manifest.write_text(json.dumps({"items": [{"product_id": "fixture", "files": [original.name],
+        "table": "daily_bars", "source": {"name": "synthetic", "permission_basis": "synthetic",
+                                          "obtained_at": f"{START}T15:00:00+08:00", "fee_class": "free"}}]}))
+    store = DataStore(root)
+    initialize_daily(store)
+    store.import_files(manifest, (original,))
+    plan = tmp_path / "backup.json"
+    plan_packed_backup(store, repository, output=plan)
+    if narrow_before_run:
+        policy["allowed_fields"] = ["code", "date", "close_raw", "source_ref"]
+        config_path.write_text(json.dumps(config))
+    point = execute_packed_backup(store, plan)
+    root.rename(tmp_path / "source-disabled")
+    destination = tmp_path / "restored"
+    restore_packed_backup(repository, point["recovery_point"], destination)
+    recovered = DataStore(destination)
+    fixed = pin_daily(recovered)
+    data = read_daily_facts(recovered, fixed, "daily_bars", start=START, end=START, codes=("SYNTH.SH",),
+                            columns=("close_raw", "source_ref"), purpose="daily_archive")
+    assert data["rows"].close_raw.tolist() == [10]
+    if narrow_before_run:
+        assert data["rows"].source_ref.isna().all()
+        assert not list(destination.glob("daily-originals/*/*"))
+    else:
+        origin = data["sources"][0]
+        location = {field: origin[field] for field in ("day", "ordinal", "sequence")}
+        assert read_daily_original(recovered, fixed, "daily_bars", location, purpose="daily_archive") == (
+            original.read_bytes()
+        )
+
+
+@pytest.mark.parametrize("include_code", [True, False])
+def test_daily_backup_keeps_a_restricted_correction_from_reviving_the_old_value(tmp_path, repository, include_code):
+    from datetime import datetime
+
+    from hetu_data.catalog import CN
+    from hetu_data.daily_read import pin_daily, read_daily_facts
+    from hetu_data.daily_store import initialize_daily, publish_batch
+    from hetu_data.packed_backup import restore_packed_backup
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "data-products.json").write_text(json.dumps({"products": {"quotes": {
+        "fee_class": "free", "permission": {"status": "declared_free", "allowed_uses": ["daily_archive"],
+                                            "allowed_operations": ["read", "backup"]},
+    }}}))
+    store = DataStore(source)
+    initialize_daily(store)
+    first = {
+        "table": "daily_bars", "source": "fixture", "coordinate": "quote", "revision_id": "original",
+        "values": {"code": "SYNTH.SH", "date": str(START), "product_id": "quotes", "close_raw": 10,
+                   "available_at": f"{START}T14:59:00+08:00", "volume_shares": 80},
+    }
+    next_quote = {
+        **first, "revision_id": "corrected", "supersedes": "original",
+        "authority": {"allowed_fields": [*(("code",) if include_code else ()),
+                                         "date", "available_at", "volume_shares"]},
+        "values": {**first["values"], "close_raw": 12, "volume_shares": 100,
+                   "available_at": f"{START}T18:00:00+08:00"},
+    }
+    independent = {"table": "daily_bars", "source": "other", "values": {
+        "code": "SYNTH.SH", "date": str(START), "product_id": "quotes", "amount_cny": 555,
+    }}
+    publish_batch(store, operation_id="original", records=[first, independent], originals=(), coverage=())
+    publish_batch(store, operation_id="correction", records=[next_quote], originals=(), coverage=())
+    point = backup(store, repository, tmp_path / "point.json")
+    source.rename(tmp_path / "offline")
+    destination = tmp_path / "restored"
+    restore_packed_backup(repository, point["recovery_point"], destination)
+    recovered = DataStore(destination)
+
+    def read(root, as_of=None):
+        return read_daily_facts(
+            root, pin_daily(root), "daily_bars", codes=("SYNTH.SH",), start=START, end=START,
+            columns=("close_raw", "volume_shares", "amount_cny"), purpose="daily_archive", as_of=as_of,
+        )
+
+    current = read(recovered)
+    assert current["rows"].close_raw.isna().all()
+    assert current["rows"].amount_cny.tolist() == [555]
+    original = read(recovered, datetime.combine(START, datetime.min.time(), CN).replace(hour=15))
+    if include_code:
+        assert current["rows"].volume_shares.tolist() == [100]
+        assert {"field": "close_raw", "reason": "restricted"} in current["gaps"]
+        assert original["rows"].close_raw.tolist() == [10]
+    else:
+        assert current["rows"].volume_shares.isna().all()
+        assert original["rows"].close_raw.isna().all()
+
+
+def test_daily_backup_keeps_a_restricted_membership_revision_from_reviving_the_period(tmp_path, repository):
+    from datetime import date
+
+    from hetu_data.daily_read import pin_daily, read_daily_facts
+    from hetu_data.daily_store import initialize_daily, publish_batch
+    from hetu_data.packed_backup import restore_packed_backup
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "data-products.json").write_text(json.dumps({"products": {"roster": {
+        "fee_class": "free", "permission": {"status": "declared_free", "allowed_uses": ["daily_archive"],
+                                            "allowed_operations": ["read", "backup"]},
+    }}}))
+    store = DataStore(source)
+    initialize_daily(store)
+    values = dict(code="SYNTH.SH", board_id="R", product_id="roster", effective_from="2024-01-01",
+                  effective_to="2024-12-31", available_at="2024-01-01T09:00:00+08:00")
+    first = dict(table="memberships", source="exchange", coordinate="member", revision_id="v1",
+                 values=dict(values, membership_kind="historical"))
+    corrected = dict(first, revision_id="v2", supersedes="v1", values=dict(
+        values, effective_from="2024-05-01", available_at="2024-04-01T09:00:00+08:00",
+    ), authority={"allowed_fields": ["board_id", "effective_from", "effective_to", "available_at"]})
+    publish_batch(store, operation_id="original", records=[first], originals=(), coverage=())
+    publish_batch(store, operation_id="correction", records=[corrected], originals=(), coverage=())
+    day = date(2024, 2, 1)
+
+    def membership(root):
+        return read_daily_facts(
+            root, pin_daily(root), "memberships", codes=("SYNTH.SH",), start=day, end=day,
+            columns=("membership_kind",), purpose="daily_archive",
+        )
+
+    assert membership(store)["rows"].empty
+    point = backup(store, repository, tmp_path / "point.json")
+    destination = tmp_path / "restored"
+    restore_packed_backup(repository, point["recovery_point"], destination)
+    result = membership(DataStore(destination))
+    assert result["rows"].empty
+    assert any(gap["reason"] == "restricted" for gap in result["gaps"])

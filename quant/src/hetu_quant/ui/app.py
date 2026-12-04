@@ -31,7 +31,7 @@ from hetu_quant.models import (
     data_request_to_dict,
     ranking_definition_to_dict,
 )
-from hetu_quant.reporting import export_result
+from hetu_quant.reporting import deferred_result_download, export_result, require_after_close_download
 from hetu_quant.ui.data_page import (
     render_archive,
     render_library,
@@ -79,10 +79,13 @@ def _parse_cn(text: str) -> datetime:
 
 
 def _page_data(root: Path, store: DataStore) -> None:
+    from hetu_data.ui.data_page import render_daily_inputs
+
     st.header("数据")
     st.caption(f"数据根：{root.resolve()}")
     st.info("更新入口默认 free；本地查询按所选快照的来源及当前读取授权核验，paid 不等于已获授权。")
     render_library(store)
+    render_daily_inputs(store)
     archives = [sid for sid, manifest in store._published_manifests()
                 if any(e["table"] == "daily_bars" for e in manifest.get("table_files", []))]
     if archives:
@@ -264,7 +267,9 @@ def _page_research(root: Path, store: DataStore) -> None:
         render_after_close_form(_make_store(data_root), root)
         return
     if kind == "排名研究":
-        snapshots = [sid for sid, _ in store._published_manifests()]
+        from hetu_quant.daily_research import DailyResearchInputs, local_research_inputs, registered_daily_ref
+
+        snapshots = local_research_inputs(store)
         if not snapshots:
             st.warning("尚无已发布快照，请先在数据页更新或导入。")
             return
@@ -296,19 +301,22 @@ def _page_research(root: Path, store: DataStore) -> None:
             return
         st.subheader("冻结定义（提交后不可修改；修改请另存新定义）")
         st.json(ranking_definition_to_dict(definition))
-        ref = SnapshotRef(snapshot_id, store.root)
         if st.button("检查资格与限制", key="check_qualification"):
             try:
-                manifest = store.load_manifest(ref)
+                daily = registered_daily_ref(store, snapshot_id)
+                ref = daily or SnapshotRef(snapshot_id, store.root)
+                start = (pd.Timestamp(cutoff) - pd.DateOffset(months=6)).date()
+                owner = store if daily is None or daily.root == store.root.resolve() else _make_store(daily.root)
+                inputs = DailyResearchInputs(owner, daily, purpose, start, cutoff, definition.as_of) if daily else store
+                manifest = inputs.load_manifest(ref)
                 product_ids = tuple(
                     sorted(
                         {str(item["product_id"]) for item in manifest.get("items", [])}
                     )
                 )
                 codes = sorted(
-                    {str(code) for code in store.read_table(ref, "daily_bars")["code"]}
+                    {str(code) for code in inputs.read_table(ref, "daily_bars")["code"].dropna()}
                 )
-                start = (pd.Timestamp(cutoff) - pd.DateOffset(months=6)).date()
                 request = DataRequest(
                     product_ids=product_ids,
                     codes=tuple(codes),
@@ -317,7 +325,7 @@ def _page_research(root: Path, store: DataStore) -> None:
                     as_of=definition.as_of,
                     purpose=purpose,
                 )
-                report = store.qualify(request, ref)
+                report = inputs.qualify(request, ref)
             except Exception as error:  # noqa: BLE001
                 st.error(f"资格检查失败：{type(error).__name__}: {error}")
             else:
@@ -533,7 +541,13 @@ def _page_results(root: Path) -> None:
         from hetu_quant.ui.after_close_page import render_after_close_result
 
         render_after_close_result(ref)
-        _render_export(ref)
+        try:
+            require_after_close_download(ref)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            st.session_state.pop("export_payload", None)
+            st.caption(str(error))
+        else:
+            _render_export(ref, deferred=True)
         return
     if ref.status == "limited":
         st.warning("研究受限（limited）：席位或口径不足，缺口如实列出，不冒充正常完成")
@@ -675,12 +689,12 @@ def _page_results(root: Path) -> None:
     _render_export(ref)
 
 
-def _render_export(ref) -> None:
+def _render_export(ref, *, deferred=False) -> None:
     result_id = ref.result_id
     if st.button("导出 ZIP（只读已发布产物）", key="export_result"):
         try:
             zip_path = export_result(ref, Path(tempfile.mkdtemp(prefix="hetu-export-")))
-            payload = zip_path.read_bytes()
+            payload = None if deferred else zip_path.read_bytes()
         except Exception as error:  # noqa: BLE001
             st.error(f"导出失败：{type(error).__name__}: {error}")
         else:
@@ -694,7 +708,7 @@ def _render_export(ref) -> None:
         _, payload, name = cached
         st.download_button(
             "下载 ZIP",
-            data=payload,
+            data=(lambda: deferred_result_download(ref)) if deferred else payload,
             file_name=name,
             mime="application/zip",
             key="download_zip",

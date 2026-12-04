@@ -25,10 +25,12 @@ from hetu_data.archive import (
     filter_bars,
 )
 from hetu_data.locking import worker_lock
-from hetu_data.models import LibraryRef, SnapshotRef
+from hetu_data.models import DailyRef, LibraryRef, SnapshotRef
 from hetu_data.store import TABLE_SCHEMAS, DataStore, SnapshotTamperedError, _sha256, query_column
 
 _PROVENANCE = ("source_root", "snapshot_id")
+_LEGACY_CLOSE_FIELDS = {"table_name", "record_key", "revision_id", "evidence_ref",
+                        "sha256", "verified", "published_at"}
 _SUMMARY = ("library_id", "previous_library_id", "created_at", "status", "source_policy", "sources")
 _OBSERVATION_LABELS = {
     "status_unresolved": "primary_status_unresolved",
@@ -48,6 +50,11 @@ def _manifest_path(store, ref):
 
 
 def load_library(store, ref):
+    if ref.root.resolve() != store.root.resolve():
+        from hetu_data.daily_migration import migrated_library
+
+        if document := migrated_library(store, ref):
+            return document
     document = json.loads(_manifest_path(store, ref).read_text(encoding="utf-8"))
     if document["library_id"] != ref.library_id or Path(document["root"]).resolve() != ref.root.resolve():
         raise SnapshotTamperedError("library identity does not match its reference")
@@ -100,6 +107,8 @@ def _safe_evidence(owner, evidence_ref):
 
 def archive_source_policy(document):
     """只接受发布时锁定、明确限定原价档案用途及差异范围的依据。"""
+    if document.get("_migrated_daily"):
+        return document["_migrated_archive_policy"]
     policy = document["source_policy"]
     product, ref, digest = (policy.get(key) for key in ("primary_product_id", "basis_ref", "basis_sha256"))
     if not (product and ref and digest):
@@ -354,7 +363,14 @@ def publish_library(store, *, asset_snapshots, previous=None):
     return ref
 
 
-def _select_revisions(frame, table, revisions):
+def revision_replacements(revisions, table):
+    return {
+        (rule["root"], rule["selected_snapshot_id"], rule["product_id"])
+        for rule in revisions if rule["table"] == table
+    }
+
+
+def _select_revisions(frame, table, revisions, *, match_fields=(), replacement_witness=None):
     clock = next((key for key in ("date", "ex_date") if key in frame), None)
     if clock is None or frame.empty:
         return frame
@@ -366,8 +382,12 @@ def _select_revisions(frame, table, revisions):
         mask &= frame[clock].between(rule["start"], rule["end"])
         if "code" in frame:
             mask &= frame.code.isin(rule["codes"])
-        selected = frame[mask & frame.snapshot_id.eq(rule["selected_snapshot_id"])]
+        replacement = mask & frame.snapshot_id.eq(rule["selected_snapshot_id"])
+        if replacement_witness is not None:
+            replacement &= frame[replacement_witness].eq(True)
+        selected = frame[replacement]
         keys = ["code", clock] if "code" in frame else [clock]
+        keys.extend(match_fields)
         selected_keys = set(selected[keys].itertuples(index=False, name=None))
         old = frame[mask & frame.snapshot_id.eq(rule["superseded_snapshot_id"])]
         superseded = [index for index, key in zip(old.index, old[keys].itertuples(index=False, name=None), strict=True)
@@ -414,13 +434,23 @@ def read_scoped_product(owner, ref, name, *, codes, start, end, columns, product
     return owner.read_range(ref, name, codes=codes or (), start=start, end=end, columns=columns, product_id=product_id)
 
 
-def _read_library_range(store, manifest, name, *, codes, start, end, columns, product_id=None, products_by_asset=None):
+def _read_library_range(
+    store, manifest, name, *, codes, start, end, columns, product_id=None, products_by_asset=None, browse_limits=None,
+    browse_fields=None, project=False,
+):
     schema = TABLE_SCHEMAS.get(name)
     if not schema or not columns or not set(columns).issubset((*schema["columns"], *_PROVENANCE)):
         raise ValueError("unknown table or column")
     if start > end:
         raise ValueError("start must not exceed end")
+    if manifest.get("_migrated_daily"):
+        return _read_migrated_library(store, manifest, name, codes=codes, start=start, end=end,
+                                      columns=columns, product_id=product_id, products_by_asset=products_by_asset)
     frames = []
+    masked_replacements = (
+        revision_replacements(manifest["revision_selections"], name)
+        if browse_fields is not None and name == "calendar" else set()
+    )
     eligible = {
         (row["root"], row["snapshot_id"]) for row in manifest["table_files"]
         if row["table"] == name and (product_id is None or row["product_id"] == product_id)
@@ -436,28 +466,120 @@ def _read_library_range(store, manifest, name, *, codes, start, end, columns, pr
             continue
         owner, ref, _ = _locked_asset(store, asset)
         for pid in products:
+            read_columns = tuple(schema["columns"])
+            coordinates = {"product_id", "source_ref", *_PROVENANCE}
+            readable = True
+            if browse_fields is not None:
+                allowed = browse_fields.get((*key, name, pid))
+                readable = allowed is not None and set(columns) - coordinates <= allowed
+                if not readable and (allowed is None or (*key, pid) not in masked_replacements):
+                    continue
+            if not readable:
+                read_columns = ("date", "product_id")
+            elif project or browse_fields is not None:
+                revision_keys = {"code", "date", "ex_date"}
+                read_columns = tuple(field for field in read_columns if field in coordinates | revision_keys
+                                     or field in columns)
             if products_by_asset is None:
                 frame = owner.read_range(ref, name, codes=codes, start=start, end=end,
-                                         columns=tuple(schema["columns"]), product_id=pid)
+                                         columns=read_columns, product_id=pid)
             else:
-                frame = read_scoped_product(owner, ref, name, codes=codes, start=start, end=end,
-                                            columns=tuple(schema["columns"]), product_id=pid)
+                requested_codes, left, right = (browse_limits or {}).get((*key, name, pid), (codes, start, end))
+                if "code" in schema["columns"]:
+                    requested_codes = tuple(code for code in requested_codes if code in codes)
+                if left > right:
+                    continue
+                frame = read_scoped_product(owner, ref, name, codes=requested_codes, start=left, end=right,
+                                            columns=read_columns, product_id=pid)
             if not frame.empty:
-                frames.append(frame.assign(source_root=str(owner.root.resolve()), snapshot_id=ref.snapshot_id))
+                frames.append(frame.assign(
+                    source_root=str(owner.root.resolve()), snapshot_id=ref.snapshot_id, _readable=readable,
+                ))
     if not frames:
         return pd.DataFrame({
             column: pd.Series(dtype="float64" if query_column(name, column).startswith("TRY_CAST") else "object")
             for column in columns
         })
     merged = _select_revisions(pd.concat(frames, ignore_index=True), name, manifest["revision_selections"])
+    merged = merged.loc[merged["_readable"]]
     for asset in manifest["asset_snapshots"]:
         if asset.get("original_root"):
             relocated = merged.source_root.eq(asset["root"]) & merged.snapshot_id.eq(asset["snapshot_id"])
             merged.loc[relocated, "source_root"] = asset["original_root"]
-    fact_columns = [c for c in schema["columns"] if c != "source_ref"]
+    fact_columns = [c for c in schema["columns"] if c != "source_ref" and c in merged]
     order = [column for column in ("code", "date", "ex_date", "product_id", *_PROVENANCE, "source_ref")
              if column in merged]
-    return merged.drop_duplicates(fact_columns).sort_values(order).loc[:, list(columns)].reset_index(drop=True)
+    return merged.drop_duplicates(fact_columns).sort_values(order).reindex(columns=columns).reset_index(drop=True)
+
+
+def _read_migrated_library(store, document, table, *, codes, start, end, columns, product_id=None,
+                           products_by_asset=None, as_of=None, purpose="daily_archive", close_products=None,
+                           attest_closes=False):
+    from hetu_data.daily_read import _known_at, _within, permitted_fields
+    from hetu_data.daily_store import _DISCLOSURES, legacy_operation, operation_receipt, operation_rows
+
+    store = store.current_daily_permissions()
+    schema = TABLE_SCHEMAS[table]
+    candidates, witnesses = [], []
+    for asset in document["asset_snapshots"]:
+        if table not in asset["tables"]:
+            continue
+        root, snapshot = asset["root"], asset["snapshot_id"]
+        old = SnapshotRef(snapshot, Path(root))
+        operation = legacy_operation(store, old)
+        if not operation:
+            raise SnapshotTamperedError("a member of the original library is unavailable in the daily root")
+        receipt = operation_receipt(store, operation)
+        proofs = {}
+        products = None if close_products is None else close_products.get((root, snapshot), ())
+        if attest_closes and "knowledge_evidence" in asset["tables"]:
+            for proof in operation_rows(store, receipt, "knowledge_evidence"):
+                values = proof["values"]
+                if proof.get("legacy_close_claims"):
+                    proofs.setdefault(values["record_key"], []).append(proof)
+        scope = {} if table in _DISCLOSURES else {"start": start, "end": end}
+        for row in operation_rows(store, receipt, table, codes=codes, product_id=product_id, **scope):
+            values = row["values"]
+            if products_by_asset is not None and values["product_id"] not in products_by_asset.get(
+                (root, snapshot), ()
+            ):
+                continue
+            if not _within(row, None, str(start), str(end)):
+                continue
+            matches = []
+            for proof in proofs.get(f"{values.get('code')}|{values.get('date')}|close_raw", ()):
+                if any(_close_matches(values, claim) for claim in proof["legacy_close_claims"]):
+                    stamp = datetime.fromisoformat(proof["values"]["published_at"])
+                    if stamp.tzinfo is not None:
+                        matches.append((stamp, proof))
+            known = [(stamp, proof) for stamp, proof in matches if as_of is None or stamp <= as_of]
+            if not (known if matches else _known_at(row, as_of)):
+                continue
+            keys = tuple(field for field in ("code", "date", "ex_date", "product_id") if field in schema["columns"])
+            witnesses.append({key: values.get(key) for key in keys} | {"source_root": root, "snapshot_id": snapshot})
+            fields = permitted_fields(store, row, purpose, "read")
+            candidate = {key: values.get(key) for key in (*schema["columns"], "available_at") if key in fields}
+            if "available_at" in fields:
+                candidate["published_at"] = values.get("available_at")
+            if "close_raw" in fields and known:
+                allowed = [(stamp, proof["values"]["evidence_ref"]) for stamp, proof in known
+                           if (products is None or proof["values"]["product_id"] in products)
+                           and _LEGACY_CLOSE_FIELDS <= permitted_fields(store, proof, purpose, "read")]
+                if allowed:
+                    stamp, evidence = max(allowed)
+                    candidate.update(published_at=stamp.isoformat(), evidence_ref=evidence)
+            if fields:
+                candidate.update(source_root=asset.get("original_root", root), snapshot_id=snapshot)
+            candidates.append(candidate)
+    if not witnesses:
+        return pd.DataFrame(columns=columns)
+    effective = _select_revisions(pd.DataFrame(witnesses), table, document["revision_selections"])
+    rows = [candidates[index] for index in effective.index if candidates[index]]
+    facts = [key for key in schema["columns"] if key != "source_ref"]
+    if attest_closes:
+        facts.extend(["published_at", "evidence_ref"])
+    frame = pd.DataFrame(rows).reindex(columns=tuple(dict.fromkeys((*facts, *columns))))
+    return frame.drop_duplicates(facts).loc[:, list(columns)].reset_index(drop=True)
 
 
 def _archive_factor_aliases(store, document, policy=None):
@@ -515,6 +637,13 @@ def _read_archive_factors(store, document, *, codes, start, end, columns, produc
 
 
 def read_library_range(store, ref, name, *, codes, start, end, columns, product_id=None, archive_factors=False):
+    if isinstance(ref, DailyRef):
+        from hetu_data.daily_read import read_daily_facts
+
+        return read_daily_facts(
+            store, ref, name, codes=codes, start=start, end=end, columns=columns,
+            purpose="daily_archive", product_id=product_id,
+        )["rows"]
     document = load_library(store, ref)
     if archive_factors:
         if name != "adjustment_factors":
@@ -579,13 +708,40 @@ def _select_archive_observations(bars, policy):
     return bars.drop(index=dropped).reset_index(drop=True), pd.DataFrame(quality), explanations
 
 
+def _filter_daily(rows, columns, predicates):
+    required = tuple(dict.fromkeys(("code", "date", "product_id", "source_ref", *rows.columns)))
+    return filter_bars(rows.reindex(columns=required), columns=columns, predicates=predicates).loc[:, list(columns)]
+
+
 def query_library(store, ref, *, codes, start, end, markets=(), columns=ARCHIVE_COLUMNS, predicates=(),
-                  daily_products=None, auxiliary_products=None):
+                  daily_products=None, auxiliary_products=None, browse_limits=None, browse_fields=None,
+                  _scoped_bars=None, operation="read"):
     """Query registered rows, optionally limiting tables to selected products per (root, snapshot ID)."""
     if start > end:
         raise ValueError("start must not exceed end")
     if not codes or set(markets) - {"SH", "SZ", "BJ"}:
         raise ValueError("an explicit code selection and valid markets are required")
+    if isinstance(ref, DailyRef):
+        from hetu_data.daily_read import daily_quote_coverage, read_daily_facts
+
+        if any(scope is not None for scope in (daily_products, auxiliary_products, browse_limits, browse_fields,
+                                               _scoped_bars)):
+            raise ValueError("use an explicit daily product selection for daily reads")
+        selected = tuple(code for code in codes if not markets or code.rsplit(".", 1)[-1] in markets)
+        selection = dict(root_id=ref.root_id, sequence=ref.sequence, root=str(ref.root),
+                         codes=selected, markets=markets, start=str(start), end=str(end), columns=columns,
+                         purpose="daily_archive", predicates=predicates)
+        if not selected:
+            return dict(selection=selection, bars=pd.DataFrame(columns=columns), gaps=pd.DataFrame(),
+                        sources=[], status="limited", coverage={"actual": 0})
+        requested = tuple(dict.fromkeys([*columns, "code", "date", *(entry["field"] for entry in predicates)]))
+        result = read_daily_facts(store, ref, "daily_bars", codes=selected, start=start, end=end,
+                                  columns=requested, purpose="daily_archive", operation=operation,
+                                  required_fields=tuple(entry["field"] for entry in predicates))
+        coverage, gaps = daily_quote_coverage(store, ref, selected, start, end, result, operation=operation)
+        return dict(selection=selection, bars=_filter_daily(result["rows"], columns, predicates),
+                    gaps=pd.DataFrame(gaps), sources=result["sources"], coverage=coverage,
+                    status="limited" if any(gap["reason"] != "suspended" for gap in gaps) else "complete")
     selection = json.loads(json.dumps(dict(library_id=ref.library_id, root=str(ref.root.resolve()), codes=codes,
                                            markets=markets, start=start.isoformat(), end=end.isoformat(),
                                            columns=columns, predicates=predicates)))
@@ -600,14 +756,18 @@ def query_library(store, ref, *, codes, start, end, markets=(), columns=ARCHIVE_
     manifest = load_library(store, ref)
     selected = tuple(code for code in codes if not markets or code.rsplit(".", 1)[-1] in markets)
 
-    def read(table, fields, product_id=None):
-        if not selected:
+    def read(table, fields, product_id=None, *, subjects=None):
+        codes_to_read = selected if subjects is None else subjects
+        if not codes_to_read:
             return pd.DataFrame(columns=fields)
         products = daily_products if table == "daily_bars" else (auxiliary_products or {}).get(table)
-        return _read_library_range(store, manifest, table, codes=selected, start=start, end=end,
-                                   columns=fields, product_id=product_id, products_by_asset=products)
+        return _read_library_range(
+            store, manifest, table, codes=codes_to_read, start=start, end=end, columns=fields,
+            product_id=product_id, products_by_asset=products, browse_limits=browse_limits, browse_fields=browse_fields,
+            project=table == "securities",
+        )
 
-    bars = read("daily_bars", (*ARCHIVE_COLUMNS, *_PROVENANCE))
+    bars = read("daily_bars", (*ARCHIVE_COLUMNS, *_PROVENANCE)) if _scoped_bars is None else _scoped_bars
     policy = archive_source_policy(manifest)
     source_exit_rule = bool(policy and policy.get("tushare_delist_date_exclusive") is True)
     policy_days = policy.get("object_days", ()) if policy else ()
@@ -671,7 +831,9 @@ def query_library(store, ref, *, codes, start, end, markets=(), columns=ARCHIVE_
         gaps = pd.concat([gaps, pd.DataFrame([
             dict(code=code, start=day, end=day, reason="invalid_bar_fields") for code, day in sorted(field_issues)
         ])], ignore_index=True)
-    has_conflict = gaps.reason.isin(("conflicting_bars", "conflicting_trade_evidence", "invalid_bar_fields")).any()
+    has_blocking_gap = gaps.reason.isin(
+        ("conflicting_bars", "conflicting_trade_evidence", "invalid_bar_fields", "exit_boundary_unknown")
+    ).any()
     observations = []
     if policy and "observation_days" in policy:
         display = {key: label for key, label in policy["observation_days"].items()
@@ -681,9 +843,12 @@ def query_library(store, ref, *, codes, start, end, markets=(), columns=ARCHIVE_
         )
         if not observation_gaps.empty:
             gaps = pd.concat([gaps, observation_gaps], ignore_index=True)
-    status = "limited" if has_conflict or auxiliary_limits or observations else manifest["status"]
+    status = "limited" if has_blocking_gap or auxiliary_limits or observations else manifest["status"]
     filtered = filter_bars(bars, columns=tuple(c for c in columns if c not in _PROVENANCE), predicates=predicates)
-    return dict(selection=selection, status=status, bars=filtered.join(bars[list(_PROVENANCE)]),
+    provenance = list(_PROVENANCE)
+    if _scoped_bars is not None and "_quote_source" in bars:
+        provenance.append("_quote_source")
+    return dict(selection=selection, status=status, bars=filtered.join(bars[provenance]),
                 gaps=gaps, auxiliary_limits=auxiliary_limits, sources=manifest["sources"],
                 source_differences=differences, primary_observations=observations,
                 status_differences=status_differences,
@@ -702,18 +867,34 @@ def _sql_nodes(value):
 
 
 def query_library_sql(store, selection, sql, parameters=()):
-    ref = LibraryRef(selection["library_id"], Path(selection["root"]))
-    daily_products = None
-    if "daily_products" in selection:
-        daily_products = {(root, snapshot): products for root, snapshot, products in selection["daily_products"]}
-    auxiliary_products = None
-    if "auxiliary_products" in selection:
-        auxiliary_products = {table: {(root, snapshot): products for root, snapshot, products in assets}
-                              for table, assets in selection["auxiliary_products"].items()}
-    selected = query_library(store, ref, codes=tuple(selection["codes"]), markets=tuple(selection["markets"]),
-                             start=date.fromisoformat(selection["start"]), end=date.fromisoformat(selection["end"]),
-                             columns=tuple(selection["columns"]), predicates=tuple(selection["predicates"]),
-                             daily_products=daily_products, auxiliary_products=auxiliary_products)
+    if "root_id" in selection:
+        from hetu_data.daily_read import read_daily_facts
+
+        ref = DailyRef(Path(selection["root"]), selection["root_id"], selection["sequence"])
+        requested = tuple(selection["columns"])
+        predicates = tuple(selection.get("predicates", ()))
+        fields = tuple(dict.fromkeys([*requested, *(item["field"] for item in predicates)]))
+        result = read_daily_facts(
+            store, ref, "daily_bars", codes=tuple(selection["codes"]),
+            start=date.fromisoformat(selection["start"]), end=date.fromisoformat(selection["end"]),
+            columns=fields, purpose=selection.get("purpose", "daily_archive"),
+            required_fields=tuple(entry["field"] for entry in predicates),
+        )
+        bars = _filter_daily(result["rows"], requested, predicates)
+    else:
+        ref = LibraryRef(selection["library_id"], Path(selection["root"]))
+        daily_products = None
+        if "daily_products" in selection:
+            daily_products = {(root, snapshot): products for root, snapshot, products in selection["daily_products"]}
+        auxiliary_products = None
+        if "auxiliary_products" in selection:
+            auxiliary_products = {table: {(root, snapshot): products for root, snapshot, products in assets}
+                                  for table, assets in selection["auxiliary_products"].items()}
+        selected = query_library(store, ref, codes=tuple(selection["codes"]), markets=tuple(selection["markets"]),
+                                 start=date.fromisoformat(selection["start"]), end=date.fromisoformat(selection["end"]),
+                                 columns=tuple(selection["columns"]), predicates=tuple(selection["predicates"]),
+                                 daily_products=daily_products, auxiliary_products=auxiliary_products)
+        bars = selected["bars"]
     config = dict(enable_external_access=False, autoload_known_extensions=False, autoinstall_known_extensions=False)
     with duckdb.connect(config=config) as conn:
         try:
@@ -730,7 +911,7 @@ def query_library_sql(store, selection, sql, parameters=()):
             for table in tables
         ):
             raise ValueError("library SQL may only read the selected daily_bars")
-        conn.register("daily_bars", selected["bars"])
+        conn.register("daily_bars", bars)
         return conn.execute(sql, parameters).df()
 
 
@@ -759,20 +940,23 @@ def _close_evidence(owner, ref, document, *, products, start, end):
             read_scoped_product(owner, ref, table, codes=(), start=start, end=end, columns=columns, product_id=product)
             for product in products
         ], ignore_index=True)
-    grouped, originals = {}, {}
-    for row in frame[frame.table_name.eq("daily_bars")].itertuples(index=False):
-        if str(row.verified).lower() not in ("1", "true"):
-            continue
-        key = str(row.evidence_ref), str(row.sha256)
-        if key not in originals:
-            originals[key] = _read_close_attestations(owner, *key)
-        for fact in originals[key].get((str(row.record_key), str(row.revision_id)), ()):
-            if fact.get("published_at") == row.published_at:
-                grouped.setdefault(str(row.record_key), []).append((row, fact))
+    grouped, registrations = {}, {}
+    closes = frame.table_name.eq("daily_bars") & frame.record_key.astype(str).str.endswith("|close_raw")
+    for row in frame[closes].itertuples(index=False):
+        if str(row.verified).lower() in ("1", "true"):
+            key = str(row.evidence_ref), str(row.sha256)
+            registrations.setdefault(key, []).append(row)
+    for key, rows in registrations.items():
+        versions = {(str(row.record_key), str(row.revision_id)) for row in rows}
+        originals = _read_close_attestations(owner, *key, record_versions=versions)
+        for row in rows:
+            for fact in originals.get((str(row.record_key), str(row.revision_id)), ()):
+                if fact.get("published_at") == row.published_at:
+                    grouped.setdefault(str(row.record_key), []).append((row, fact))
     return grouped
 
 
-def _read_close_attestations(owner, name, digest):
+def _read_close_attestations(owner, name, digest, *, record_versions, project_value=None, metadata_only=False):
     if Path(name).name != name or name.startswith("."):
         return {}
     path = _safe_evidence(owner, f"evidence/{name}")
@@ -786,22 +970,105 @@ def _read_close_attestations(owner, name, digest):
         rows = data.get("records", [data])
         result = {}
         for row in rows:
-            result.setdefault((row["record_key"], row["revision_id"]), []).append(row)
+            version = row["record_key"], row["revision_id"]
+            if version not in record_versions:
+                continue
+            if metadata_only:
+                row = {key: row[key] for key in ("product_id", "source_ref", "published_at") if key in row}
+            elif project_value is not None and isinstance(row.get("value"), dict):
+                row = dict(row, value=project_value(row["value"]))
+            result.setdefault(version, []).append(row)
         return result
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {}
 
 
+def _prefer_documented_close(eligible, code, day, policy):
+    if policy and len({r["close_raw"] for r in eligible}) > 1 and (
+        code in policy["codes"] and policy["start"] <= day <= policy["end"]
+        and "close_raw" in policy["fields"]
+        and {r["product_id"] for r in eligible} <= {policy["primary_product_id"], *policy["compared_product_ids"]}
+    ):
+        return [r for r in eligible if r["product_id"] == policy["primary_product_id"]] or eligible
+    return eligible
+
+
+def _close_matches(quote, claim):
+    try:
+        price = float(quote.get("close_raw"))
+    except (TypeError, ValueError):
+        return False
+    return (
+        claim.get("product_id") == quote.get("product_id")
+        and claim.get("value") == price
+        and ("source_ref" not in claim or claim["source_ref"] == quote.get("source_ref"))
+    )
+
+
 def read_known_closes(
-    store: DataStore, source: SnapshotRef | LibraryRef, *, codes: tuple[str, ...],
-    start: date, end: date, at: datetime, daily_products=None, knowledge_products=None,
+    store: DataStore, source: SnapshotRef | LibraryRef | DailyRef, *, codes: tuple[str, ...],
+    start: date, end: date, at: datetime, daily_products=None, knowledge_products=None, purpose="daily_archive",
+    operation="read",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Read proven closes, with separate optional product grants for prices and their attestations."""
     if at.tzinfo is None or start > end:
         raise ValueError("invalid close evidence window or timezone")
     columns = ["code", "date", "close_raw", "product_id", "source_ref", "snapshot_id",
                "published_at", "evidence_ref", "source_root"]
+    from hetu_data.daily_store import legacy_operation, operation_receipt, operation_rows
+
+    legacy = legacy_operation(store, source) if isinstance(source, SnapshotRef) else None
+    if operation != "read" and not isinstance(source, DailyRef) and legacy is None:
+        raise ValueError("a download projection requires a fixed daily selection")
+    if isinstance(source, DailyRef) or legacy is not None:
+        from hetu_data.daily_read import project_daily_rows, read_daily_facts
+
+        if legacy is None:
+            result = read_daily_facts(
+                store, source, "daily_bars", codes=codes, start=start, end=end,
+                columns=tuple(columns[:5]), purpose=purpose, as_of=at, attest=True, operation=operation,
+            )
+            source_root, snapshot_id = str(source.root), str(source.sequence)
+        else:
+            receipt = operation_receipt(store, legacy)
+            rows = operation_rows(store, receipt, "daily_bars", codes=codes, start=start, end=end)
+            source_root, snapshot_id = str(source.root.resolve()), source.snapshot_id
+            if daily_products is not None:
+                allowed = daily_products.get((source_root, snapshot_id), ())
+                rows = [row for row in rows if row["values"]["product_id"] in allowed]
+            result = project_daily_rows(
+                store.current_daily_permissions(), "daily_bars", rows, tuple(columns[:5]), purpose, operation, at,
+                attest=True,
+            )
+        records = []
+        for row in result["attested_records"]:
+            if row.get("close_raw") is None:
+                continue
+            witnesses = row["field_evidence"]["close_raw"]["sources"]
+            known_times = [item["published_at"] for item in witnesses if item.get("published_at")]
+            records.append(dict(row, published_at=max(known_times, key=datetime.fromisoformat) if known_times else None,
+                                source_root=source_root, snapshot_id=snapshot_id))
+        gaps = pd.DataFrame(result["gaps"], columns=["code", "date", "field", "reason", "sources"])
+        return pd.DataFrame(records, columns=columns), gaps
     documents = load_library(store, source) if isinstance(source, LibraryRef) else {}
+    if documents.get("_migrated_daily"):
+        bars = _read_migrated_library(store, documents, "daily_bars", codes=codes, start=start, end=end,
+                                      columns=columns, as_of=at, products_by_asset=daily_products, purpose=purpose,
+                                      close_products=knowledge_products, attest_closes=True)
+        facts, gaps = [], []
+        policy = archive_source_policy(documents)
+        for (code, day), rows in bars.dropna(subset=["code", "date"]).groupby(["code", "date"]):
+            eligible = rows.dropna(subset=["close_raw"]).sort_values(["published_at", "snapshot_id"]).to_dict("records")
+            known = _prefer_documented_close(eligible, code, day, policy)
+            if len({item["close_raw"] for item in known}) == 1:
+                facts.append(known[-1])
+            else:
+                gaps.append(dict(code=code, date=day, field="close_raw",
+                                 reason="conflicting_original_close" if len(known) else "original_close_unproved",
+                                 source_refs=sorted(set(rows.source_ref.dropna()))))
+        return pd.DataFrame(facts, columns=columns), pd.DataFrame(
+            gaps, columns=("code", "date", "field", "reason", "source_refs"),
+        )
     knowledge_assets = {(item["root"], item["snapshot_id"]) for item in documents.get("asset_snapshots", [])
                         if "knowledge_evidence" in item["tables"]}
     observed, versioned = {}, []
@@ -826,9 +1093,7 @@ def read_known_closes(
             coordinate = str(bar.code), str(bar.date)
             observed.setdefault(coordinate, set()).add(str(bar.source_ref))
             for proof, fact in evidence.get("|".join((*coordinate, "close_raw")), ()):
-                if fact.get("product_id") != bar.product_id or fact.get("value") != bar.close_raw:
-                    continue
-                if "source_ref" in fact and fact["source_ref"] != bar.source_ref:
+                if not _close_matches(bar._asdict(), fact):
                     continue
                 try:
                     stamp = datetime.fromisoformat(str(proof.published_at))
@@ -855,14 +1120,7 @@ def read_known_closes(
         if len(eligible) > 1 and documents.get("revision_selections"):
             eligible = _select_revisions(pd.DataFrame(eligible), "daily_bars",
                                          documents["revision_selections"]).to_dict("records")
-        if len({r["close_raw"] for r in eligible}) > 1 and policy and (
-            code in policy["codes"] and policy["start"] <= day <= policy["end"]
-            and "close_raw" in policy["fields"]
-            and {r["product_id"] for r in eligible} <= {policy["primary_product_id"], *policy["compared_product_ids"]}
-        ):
-            primary = [r for r in eligible if r["product_id"] == policy["primary_product_id"]]
-            if primary:
-                eligible = primary
+        eligible = _prefer_documented_close(eligible, code, day, policy)
         if eligible and len({r["close_raw"] for r in eligible}) == 1:
             facts.append(max(eligible, key=lambda row: (datetime.fromisoformat(row["published_at"]),
                                                          row["snapshot_id"], row["evidence_ref"])))
@@ -879,6 +1137,12 @@ def read_known_closes(
 
 def daily_codes(store, source, *, start: date, end: date, daily_products=None) -> tuple[str, ...]:
     """Discover available codes only within the selected, readable daily partitions."""
+    if isinstance(source, DailyRef):
+        from hetu_data.daily_read import read_daily_facts
+
+        rows = read_daily_facts(store, source, "daily_bars", codes=(), start=start, end=end,
+                               columns=("code", "date"), purpose="daily_archive")["rows"]
+        return tuple(sorted(rows["code"].dropna().unique()))
     codes = set()
     for owner, ref, manifest in selected_snapshot_assets(store, source, "daily_bars"):
         key = str(owner.root.resolve()), ref.snapshot_id

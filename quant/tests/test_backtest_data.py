@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 import pytest
+
 from backtest_cases import build_case_store as _build_store
 from backtest_cases import case_definition as _definition
 from backtest_cases import make_backtest_case
@@ -20,6 +21,94 @@ from fixtures import annotate_actions_coverage
 from hetu_quant.backtest_data import _signal_days, prepare_backtest, select_known_versions
 
 CN = ZoneInfo("Asia/Shanghai")
+
+
+def test_monthly_prepare_reads_the_fixed_daily_reference(tmp_path, monkeypatch):
+    from hashlib import sha256
+
+    from hetu_data.daily_read import pin_daily
+    from hetu_data.daily_store import initialize_daily, publish_batch
+    from streamlit.testing.v1 import AppTest
+
+    from backtest_cases import _account_protocol
+    from hetu_quant.backtest_models import BacktestDefinition
+    from hetu_quant.daily_research import daily_id
+    from hetu_quant.data import DataStore
+    from hetu_quant.experiments import ExperimentStore
+    from hetu_quant.ui import app
+
+    store = DataStore(tmp_path / "data")
+    initialize_daily(store)
+    day, code = "2024-01-31", "A.SH"
+    clock = f"{day}T14:55:00+08:00"
+    early = "2023-12-31T12:00:00+08:00"
+    (store.root / "evidence").mkdir()
+    original = b"ordinary shares in A.SH, listed since 2022-01-01"
+    (store.root / "evidence" / "identity").write_bytes(original)
+    identity = dict(code=code, valid_from="2022-01-01", valid_to="", listed=True,
+                    market="SH", board="main", available_at=early, evidence_ref="identity")
+    facts = {
+        "calendar": [dict(date=day, is_trading_day=True, available_at=early)],
+        "daily_bars": [dict(code=code, date=day, close_raw=10, available_at=clock)],
+        "security_status": [dict(code=code, date=day, is_suspended=False, is_listed=True, available_at=clock)],
+        "corporate_actions": [],
+        "historical_securities": [identity],
+        "trading_rules": [dict(rule_id="fixture", market="SH", valid_from="2022-01-01",
+                               valid_to="", available_at=early)],
+        "knowledge_evidence": [dict(table_name="historical_securities", record_key=code, revision_id="original",
+                                    supersedes="", published_at=early, evidence_ref="identity",
+                                    sha256=sha256(original).hexdigest(), verified=True)],
+        "market_cap": [dict(code=code, date=day, market_cap_cny=1_000_000_000, available_at=clock)],
+    }
+    for table in facts:
+        store.config["products"][table] = dict(
+            tables=[table], kind="local", fee_class="free",
+            permission=dict(status="declared_free", allowed_uses=["backtest_low_volatility"]),
+        )
+    (store.root / "data-products.json").write_text(json.dumps(store.config))
+    store = DataStore(store.root)
+    rows = {table: [dict(table=table, values=dict(product_id=table, **row)) for row in records]
+            for table, records in facts.items()}
+    actions = dict(table="corporate_actions", product_id="corporate_actions", partition=f"code={code}",
+                   available_at=clock, query_coverage=[dict(start=day, end=day, basis="ex_date")])
+    publish_batch(store, operation_id="earlier", originals=(), coverage=[actions],
+                  records=[row for table, records in rows.items() if table != "market_cap" for row in records])
+    missing_cap = pin_daily(store)
+    publish_batch(store, operation_id="cap", records=rows["market_cap"], originals=(), coverage=())
+    research = tmp_path / "research"
+    monkeypatch.setenv("HETU_QUANT_ROOT", str(research))
+    monkeypatch.setenv("HETU_DATA_ROOT", str(store.root))
+    for name, ref, expected in (
+        ("before-cap", missing_cap, False), ("with-cap", pin_daily(store), True),
+    ):
+        definition = BacktestDefinition(
+            strategy_id="universe_vw", snapshot_id=daily_id(ref), start=date.fromisoformat(day),
+            end=date.fromisoformat(day), as_of=datetime.fromisoformat(clock).astimezone(CN),
+            protocol=_account_protocol(),
+        )
+        bundle = tmp_path / name
+        report = prepare_backtest(definition, DataStore(research), bundle, record_qualification=False)
+        assert report.can_run is expected, report
+        assert json.loads((bundle / "sources.json").read_text())["daily_ref"]["sequence"] == ref.sequence
+        if expected:
+            assert pd.read_parquet(bundle / "universe.parquet").to_dict("records") == [
+                dict(signal_date=day, code=code)
+            ]
+            assert pd.read_parquet(bundle / "tables" / "market_cap.parquet").market_cap_cny.tolist() == [1_000_000_000]
+        else:
+            assert any("market_cap" in gap for gap in report.limitations)
+    page = AppTest.from_file(str(Path(app.__file__))).run()
+    page.sidebar.radio(key="page_nav").set_value("回测").run()
+    page.radio(key="bt_stage").set_value("mechanism").run()
+    assert page.selectbox(key="bt_snapshot").value == daily_id(pin_daily(store))
+    page.date_input(key="bt_start").set_value(date.fromisoformat(day))
+    page.date_input(key="bt_end").set_value(date.fromisoformat(day))
+    page.text_input(key="bt_as_of").set_value(clock).run()
+    page.button(key="bt_check_qualification").click().run()
+    assert not page.exception
+    definition, qualification = page.session_state["bt_qualification"]
+    assert definition["snapshot_id"] == daily_id(pin_daily(store)) and qualification["can_run"]
+    assert not ExperimentStore(research).list_definitions("backtest")
 
 
 # ---- test_historical_knowledge_proof ----
@@ -847,3 +936,196 @@ def test_replacing_one_exchange_cannot_hide_another_unproved_original(tmp_path):
                for gap in report.limitations)
     assert any("incompatible_account_dispositions" in gap for gap in report.limitations)
     assert not (bundle / "tables").exists()
+
+
+def test_daily_research_and_browser_share_quality_and_market_scope(tmp_path):
+    from hetu_data import DataStore
+    from hetu_data.browse import BrowseSelection, browse_page
+    from hetu_data.daily_read import pin_daily, read_daily_facts
+    from hetu_data.daily_store import initialize_daily, publish_batch
+    from hetu_data.library import query_library
+
+    from hetu_quant.daily_research import research_table
+    from hetu_quant.factors.sources import calendar_witnesses
+
+    store = DataStore(tmp_path)
+    initialize_daily(store)
+    free = {"fee_class": "free", "permission": {
+        "status": "declared_free", "allowed_uses": ["daily_archive", "factor_calculation"],
+    }}
+    (tmp_path / "data-products.json").write_text(json.dumps({"products": {
+        "bars": free, "common": free, "sz-holiday": dict(free, markets=["SZ"]),
+    }}))
+    point = date(2024, 1, 31)
+    since = str(point)
+    observed = f"{since}T14:59:00+08:00"
+    quotes = {"date": since, "product_id": "bars", "code": "SYNTH.SH", "low_raw": 9, "high_raw": 10,
+              "open_raw": 9.5, "close_raw": 99, "volume_shares": 100, "available_at": observed}
+    calendars = [
+        {"date": since, "product_id": name, "is_trading_day": flag,
+         "available_at": f"{since}T14:00:00+08:00" if flag else observed}
+        for name, flag in [("common", True), ("sz-holiday", False)]
+    ]
+    publish_batch(
+        store, operation_id="sessions-and-bars",
+        records=[{"table": "daily_bars", "values": quotes},
+                 *({"table": "calendar", "values": row} for row in calendars)],
+        originals=(), coverage=(),
+    )
+    ref = pin_daily(store)
+    cutoff = datetime.fromisoformat(f"{since}T15:00:00+08:00")
+    cols = ("code", "date", "close_raw", "volume_shares")
+    subjects = ("SYNTH.SH",)
+    query = query_library(store, ref, codes=subjects, start=point, end=point, columns=cols)
+    browse = browse_page(
+        store, BrowseSelection(ref, "factor_calculation", "daily_bars", cols, subjects, point, point),
+        scopes=(), page=1, page_size=25,
+    )
+    research = research_table(store, ref, "daily_bars", "factor_calculation", cutoff, start=point, codes=subjects)
+    for frame in (query["bars"], browse.rows, research["rows"]):
+        assert frame.close_raw.isna().all()
+        assert frame.volume_shares.tolist() == [100]
+    assert "invalid_ohlc" in set(query["gaps"].reason)
+    assert any(gap["reason"] == "invalid_ohlc" for gap in browse.gaps)
+    assert any(gap["reason"] == "invalid_ohlc" for gap in research["gaps"])
+
+    for market, flag in (("SH", True), ("SZ", False)):
+        dates = ("date", "is_trading_day", "product_id")
+        observed = browse_page(store, BrowseSelection(
+            ref, "factor_calculation", "calendar", dates, (), point, point, market=market,
+        ), scopes=(), page=1, page_size=25)
+        actual = research_table(store, ref, "calendar", "factor_calculation", cutoff,
+                                start=point, calendar_market=market)
+        assert observed.rows.is_trading_day.tolist() == actual["rows"].is_trading_day.tolist() == [flag]
+
+    witnesses = read_daily_facts(
+        store, ref, "calendar", codes=(), start=point, end=point, columns=dates,
+        purpose="factor_calculation", as_of=cutoff, attest=True,
+    )["attested_records"]
+    assert [row["is_trading_day"] for row in calendar_witnesses(witnesses, "SH")[since]] == [True]
+    assert [row["is_trading_day"] for row in calendar_witnesses(witnesses, "SZ")[since]] == [False]
+    historical = research_table(
+        store, ref, "calendar", "factor_calculation", datetime.fromisoformat(f"{since}T14:30:00+08:00"),
+        start=point, calendar_market="SZ",
+    )
+    assert historical["rows"].is_trading_day.tolist() == [True]
+
+
+@pytest.mark.parametrize(("opening", "opening_unit"), [(9.5, "元/股"), (950, "分/股")])
+def test_mixed_price_units_do_not_disable_daily_ohlc_checks(tmp_path, opening, opening_unit):
+    from hetu_data import DataStore
+    from hetu_data.daily_read import pin_daily, read_daily_original
+    from hetu_data.daily_store import initialize_daily
+    from hetu_data.library import query_library
+
+    from hetu_quant.daily_research import research_table
+
+    policy = {"status": "declared_free", "allowed_uses": ["daily_archive", "factor_calculation"],
+              "allowed_operations": ["read", "import", "evidence"]}
+    (tmp_path / "data-products.json").write_text(json.dumps({"products": {"bars": {
+        "provider": "local_file", "fee_class": "free", "permission": policy, "tables": ["daily_bars"],
+    }}}))
+    store = DataStore(tmp_path)
+    initialize_daily(store)
+    point = date(2024, 1, 31)
+    code = ("SYNTH.SH",)
+
+    def ingest(version, close, minute, **links):
+        csv = tmp_path / f"{version}.csv"
+        csv.write_text(
+            "date,code,open_raw,high_raw,low_raw,close_raw,volume_shares,"
+            "open_raw_unit,high_raw_unit,low_raw_unit,close_raw_unit\n"
+            f"{point},{code[0]},{opening},10,9,{close},123,{opening_unit},元/股,元/股,元/股\n"
+        )
+        plan = tmp_path / f"{version}.json"
+        published = f"{point}T14:{minute}:00+08:00"
+        plan.write_text(json.dumps({"items": [{
+            "product_id": "bars", "table": "daily_bars", "files": [csv.name],
+            "source": {
+                "name": "fixture", "obtained_at": published, "published_at": published,
+                "permission_basis": "synthetic", "fee_class": "free", "coordinate": "session",
+                "revision_id": version, **links,
+            },
+        }]}))
+        store.import_files(plan, (csv,))
+        return csv.read_bytes()
+
+    cutoff = datetime.fromisoformat(f"{point}T15:00:00+08:00")
+    raw = ingest("invalid", 99, 55)
+    fixed = pin_daily(store)
+    archive = query_library(store, fixed, codes=code, start=point, end=point, columns=("close_raw",))
+    research = research_table(store, fixed, "daily_bars", "factor_calculation", cutoff, start=point, codes=code)
+    assert archive["status"] == "limited" and archive["coverage"]["actual"] == 0
+    assert "invalid_ohlc" in set(archive["gaps"].reason)
+    assert research["rows"].close_raw.isna().all()
+    assert research["rows"].volume_shares.tolist() == [123]
+    gap = next(gap for gap in research["gaps"] if gap["reason"] == "invalid_ohlc")
+    witness, = gap["sources"]
+    assert witness["value"] == 99 and witness["unit"] == "元/股"
+    address = {field: witness[field] for field in ("day", "sequence", "ordinal")}
+    assert read_daily_original(store, fixed, "daily_bars", address, purpose="daily_archive") == raw
+    print(f"open={opening}{opening_unit}, archive={archive['status']}/{archive['coverage']['actual']}, "
+          f"close_original={witness['value']}, volume=123")
+    ingest("corrected", 9.75, 59, supersedes="invalid")
+    fixed = pin_daily(store)
+    archive = query_library(store, fixed, codes=code, start=point, end=point, columns=("close_raw",))
+    research = research_table(store, fixed, "daily_bars", "factor_calculation", cutoff, start=point, codes=code)
+    assert archive["status"] == "complete" and archive["coverage"]["actual"] == 1
+    assert archive["bars"].close_raw.tolist() == research["rows"].close_raw.tolist() == [9.75]
+    assert not research["gaps"]
+    print(f"open={opening}{opening_unit}, corrected archive={archive['status']}, close=9.75")
+
+def test_daily_backtest_uses_independent_actions_once_and_reports_unknown_identity(tmp_path):
+    from hetu_data.daily_read import pin_daily
+    from hetu_data.daily_store import initialize_daily, publish_batch
+
+    from hetu_quant.backtest_data import _signal_action_inputs
+    from hetu_quant.daily_research import research_table
+    from hetu_quant.data import DataStore
+
+    purpose = "backtest_low_volatility"
+    product = {
+        "fee_class": "free", "permission": {"status": "declared_free", "allowed_uses": [purpose]},
+    }
+    (tmp_path / "data-products.json").write_text(json.dumps({"products": {"actions": product}}))
+    store = DataStore(tmp_path)
+    initialize_daily(store)
+    day = date(2024, 2, 5)
+    terms = {"code": "SYNTH.SH", "ex_date": str(day), "action_type": "cash_dividend", "d": 0.5,
+             "available_at": "2024-02-03T11:00:00+08:00", "product_id": "actions"}
+    records = [
+        {"table": "corporate_actions", "source": source, "values": dict(terms, **evidence, source_ref=source)}
+        for source, evidence in (
+            ("notice-a", {"event_id": "A", "announcement_ref": "a"}),
+            ("notice-a-copy", {"announcement_ref": "a"}),
+            ("notice-b", {"event_id": "B", "announcement_ref": "b"}),
+            ("unproved-c", {}),
+            ("unproved-d", {}),
+        )
+    ]
+    for row in records[-2:]:
+        row.update(coordinate=f"line-{row['source']}", revision_id="original")
+    publish_batch(store, operation_id="investigate", records=records, originals=(), coverage=())
+    original = pin_daily(store)
+    cutoff = datetime(2024, 2, 5, 15, tzinfo=CN)
+    codes = ("SYNTH.SH",)
+    result = research_table(store, original, "corporate_actions", purpose, cutoff, codes=codes)
+    selected, gaps = _signal_action_inputs(result["rows"], "2024-02-02", str(day), codes=codes)
+    assert set(selected.event_id) == {"A", "B"}
+    assert selected.d.sum() == 1
+    assert [gap["missing_fields"] for gap in gaps] == [["event_identity_unproved"]] * 2
+    assert {ref for gap in gaps for ref in gap["source_refs"]} == {"unproved-c", "unproved-d"}
+    proofs = [
+        {**row, "revision_id": "proved", "supersedes": "original", "values": {
+            **row["values"], "event_id": event, "available_at": "2024-02-05T12:00:00+08:00",
+        }}
+        for row, event in zip(records[-2:], ("C", "D"), strict=True)
+    ]
+    publish_batch(store, operation_id="proved", records=proofs, originals=(), coverage=())
+    amended = pin_daily(store)
+    result = research_table(store, amended, "corporate_actions", purpose, cutoff, codes=codes)
+    selected, remaining = _signal_action_inputs(result["rows"], "2024-02-02", str(day), codes=codes)
+    print(f"research eligibility S={original.sequence}→{amended.sequence}, "
+          f"identity blockers={len(gaps)}→{len(remaining)}, cash={selected.d.sum()}")
+    assert set(selected.event_id) == {"A", "B", "C", "D"} and selected.d.sum() == 2.0
+    assert not remaining

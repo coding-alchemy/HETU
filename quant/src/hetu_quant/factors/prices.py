@@ -8,8 +8,8 @@ import numpy as np
 import pandas as pd
 
 from .core import by_subject, number, output, positive, require, window
-from .series import daily, prices, returns, sessions
-from .sources import known_records
+from .series import calendar_dependencies, daily, prices, require_consistent_calendar, returns, sessions
+from .sources import calendar_market, known_records, open_calendar_days, quote_subject
 
 
 def _comparable_bars(facts, request, code, count, *, previous=False):
@@ -147,10 +147,15 @@ def momentum(facts, request, code):
     require(type(skip) is int and skip >= 0, "skip", "跳期需要非负整数")
     months = request.parameters.get("months", 0)
     require(type(months) is int and months >= 0, "months", "自然月数需要非负整数")
+    calendar = None
+    if market_calendar := getattr(facts, "market_calendar", None):
+        proxy_rows = known_records(facts, "sector_proxies", request, code)
+        price_code = quote_subject(proxy_rows, request, code)
+        calendar = market_calendar(calendar_market(price_code), None, str(request.trade_date))
     if months:
         require(skip == 0, "skip", "自然月预设不跳期")
         boundary = (pd.Timestamp(request.trade_date) - pd.DateOffset(months=months)).date()
-        days = sessions(facts, request)
+        days = sorted(open_calendar_days(calendar)) if calendar is not None else sessions(facts, request)
         position = bisect_right(days, str(boundary)) - 1
         require(position >= 0, "calendar", "自然月锚点无证", period=str(boundary), subject=code)
         require(
@@ -164,10 +169,27 @@ def momentum(facts, request, code):
     else:
         count = window(request) + skip + 1
     if skip:
-        dates = sessions(facts, request)
+        dates = sorted(open_calendar_days(calendar)) if calendar is not None else sessions(facts, request)
+        if calendar is not None:
+            observation = str(request.trade_date)
+            require(dates and dates[-1] == observation, "calendar", "观察日缺已证交易日历", subject=code,
+                    period=observation)
         require(len(dates) >= count, "calendar", "跳期窗口不齐")
+        if calendar is not None:
+            left = dates[-count]
+            require_consistent_calendar(calendar, left, observation, code)
+            for table in ("daily_bars", "index_bars"):
+                for row in known_records(facts, table, request, price_code):
+                    day = row["date"]
+                    if table == "index_bars" and row.get("return_basis") not in ("price", "price_return"):
+                        continue
+                    require(not left <= day <= observation or day in calendar,
+                            "calendar", "窗口内有行情的日期缺交易日历凭据", subject=price_code, period=day)
         end = date.fromisoformat(dates[-skip - 1])
         rows, values = _comparable(facts, replace(request, trade_date=end), code, count - skip)
+        if calendar is not None:
+            skipped = calendar_dependencies(calendar, str(end), observation)
+            rows[0] = dict(rows[0], _workbench_calendar=[*rows[0].get("_workbench_calendar", ()), *skipped])
     else:
         rows, values = _comparable(facts, request, code, count)
     return float(values[-1] / values[0] - 1), rows

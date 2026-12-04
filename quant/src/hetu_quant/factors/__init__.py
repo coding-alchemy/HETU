@@ -1,5 +1,9 @@
 """Public entry point for reproducible factor calculations."""
 
+from dataclasses import replace
+
+from hetu_data.models import DailyRef
+
 from .catalog import FactorDefinition, get_factor, list_factors
 from .core import FactorFacts, FactorRequest, FactorResult, MissingFact, TeachingSource, close_cutoff, resolve_request
 from .sources import read_facts
@@ -30,4 +34,6 @@ def compute_factor(store, source, request):
     except MissingFact as error:
         result = facts.result(request, [], [error])
     result.version = definition.version
+    if isinstance(source, DailyRef):
+        result._source_ref = replace(source, root=source.root.expanduser().resolve())
     return result

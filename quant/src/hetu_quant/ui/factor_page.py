@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+from hetu_data.models import DailyRef
 
 from hetu_quant.data import AccessDenied, SnapshotTamperedError
 from hetu_quant.factors import FactorRequest, TeachingSource, close_cutoff, compute_factor, list_factors
@@ -18,6 +19,8 @@ from hetu_quant.factors.core import CN, parameter_identity, resolve_request
 from hetu_quant.factors.cross_section import component_requests
 from hetu_quant.factors.selftest import read_selftest, replay_request, replay_selftest
 from hetu_quant.factors.sources import teaching_document
+from hetu_quant.factors.workbench import build_trial
+from hetu_quant.factors.workbench_inputs import preview_inputs, visible_evidence
 from hetu_quant.ui.after_close_page import _source_choices
 
 _RESEARCH_TOPICS = (
@@ -57,7 +60,7 @@ def _catalog():
     return get_factor(st.selectbox("因子", matches, format_func=_name, key="factor_id"))
 
 
-def _result(result):
+def _result(result, *, daily_detail=None):
     st.subheader(f"选定输入状态 · {_DATA_STATES[result['status']]}")
     st.caption(
         f"请求日 {result['trade_date']}　信息截止 {result['cutoff']}　"
@@ -85,7 +88,18 @@ def _result(result):
             )
         st.dataframe(pd.DataFrame(rows), hide_index=True)
         with st.expander("复算中间量、原始输入与出处"):
-            st.json(result["rows"], expanded=False)
+            if daily_detail is None:
+                st.json(result["rows"], expanded=False)
+            else:
+                visible = {row["row_index"]: row["subject"] for row in result["rows"]}
+                selected = st.selectbox("查看对象", tuple(visible), format_func=lambda index: str(visible[index]),
+                                        key="daily_factor_input_subject")
+                if st.button("查看输入依据", key="daily_factor_evidence"):
+                    detail = daily_detail(selected)
+                    if detail["permitted"]:
+                        st.json(detail["item"], expanded=False)
+                    else:
+                        st.caption(detail["reason"])
     if result["gaps"]:
         st.dataframe(
             pd.DataFrame(
@@ -118,6 +132,7 @@ def _form(store, definition):
         json.dumps(definition.presets[preset], ensure_ascii=False, indent=2),
         key=f"factor_parameters_{factor_id}_{preset}",
     )
+    source = choices[source_id]
     try:
         updates = json.loads(raw)
         if not isinstance(updates, dict):
@@ -126,22 +141,34 @@ def _form(store, definition):
         query = resolve_request(definition, query)
         component_requests(query)
         key = parameter_identity(query.parameters)
+        daily_trial = build_trial(source, query) if isinstance(source, DailyRef) else None
     except ValueError as error:
         st.error(f"参数错误 · {getattr(error, 'field', '')} {error}")
         return None
     parameters = query.parameters
     coordinate = (factor_id, source_id, query.subjects, day, query.cutoff, key)
-    if st.button("计算所选输入", key="factor_compute"):
+    can_submit = not isinstance(source, DailyRef)
+    if daily_trial:
+        preview = preview_inputs(store, daily_trial)
+        can_submit = preview.can_submit
+        for check in preview.checks:
+            st.caption(f"{check['table']} · {check['reason']}")
+    if st.button("计算所选输入", key="factor_compute", disabled=not can_submit):
         st.session_state.pop("factor_result", None)
         try:
-            result = compute_factor(store, choices[source_id], query)
+            result = compute_factor(store, source, query)
         except (AccessDenied, SnapshotTamperedError, OSError, ValueError) as error:
             st.error(f"无法读取所选输入。{error}")
         else:
-            st.session_state["factor_result"] = coordinate, asdict(result)
+            saved_result = asdict(result) if daily_trial is None else result
+            st.session_state["factor_result"] = coordinate, saved_result, daily_trial
     saved = st.session_state.get("factor_result")
     if saved and saved[0] == coordinate:
-        _result(saved[1])
+        if len(saved) == 3 and (trial := saved[2]):
+            projected = visible_evidence(store, trial, saved[1], summary_only=True)
+            _result(projected, daily_detail=lambda index: visible_evidence(store, trial, saved[1], row_index=index))
+        else:
+            _result(saved[1])
     return parameters
 
 

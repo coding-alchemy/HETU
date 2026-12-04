@@ -43,6 +43,7 @@ class FactorResult:
     status: str
     rows: list[dict]
     gaps: list[dict]
+    _source_ref: object = field(default=None, repr=False, compare=False)
 
 
 class MissingFact(ValueError):

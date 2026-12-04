@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import sqlite3
 import uuid
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from hetu_data.catalog import CatalogStore
+from hetu_data.catalog import CatalogStore, DataTaskStore
 from hetu_data.models import JOB_STATES, JobRecord
 
 CN = ZoneInfo("Asia/Shanghai")
@@ -28,6 +29,15 @@ def _new_job_id() -> str:
     return f"job-{stamp}-{uuid.uuid4().hex[:8]}"
 
 
+@contextmanager
+def maintenance_submission_lock(root):
+    import fcntl
+
+    with (root / "submission.lock").open("a+b") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+
+
 class JobService:
     """以 ExperimentStore 的 SQLite 索引持久化 JobRecord。"""
 
@@ -36,6 +46,17 @@ class JobService:
 
     def _connect(self) -> sqlite3.Connection:
         return self.store._connect()
+
+    @contextmanager
+    def _submission(self):
+        from hetu_data.daily_cutover import require_active_writer
+
+        root = self.store.root
+        maintenance = isinstance(self.store, DataTaskStore)
+        with maintenance_submission_lock(root) if maintenance else nullcontext():
+            if maintenance:
+                require_active_writer(root)
+            yield
 
     @staticmethod
     def _record(row: sqlite3.Row) -> JobRecord:
@@ -93,6 +114,10 @@ class JobService:
         )
 
     def submit(self, definition_id: str, submission_id: str) -> JobRecord:
+        with self._submission():
+            return self._submit(definition_id, submission_id)
+
+    def _submit(self, definition_id: str, submission_id: str) -> JobRecord:
         self.store.definition_kind(definition_id)
         with self._connect() as conn:
             existing = conn.execute(
@@ -136,7 +161,7 @@ class JobService:
             return self._row(conn, job_id)
 
     def retry(self, job_id: str, submission_id: str) -> JobRecord:
-        with self._connect() as conn:
+        with self._submission(), self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             parent = self._row(conn, job_id)
             if parent.state not in _RETRYABLE_STATES:
@@ -178,7 +203,7 @@ class JobService:
 
     def cancel(self, job_id: str) -> JobRecord:
         """queued 直接 cancelled；running 记 cancel_requested；终态返回原记录。"""
-        with self._connect() as conn:
+        with self._submission(), self._connect() as conn:
             row = conn.execute(
                 "SELECT state FROM jobs WHERE job_id = ?", (job_id,)
             ).fetchone()
@@ -326,15 +351,14 @@ class JobService:
 
 def submit_update_plan(tasks, plan: dict, submission_id: str) -> JobRecord:
     """找回同次点击冻结的定义；新点击显式生成新任务。"""
-    import fcntl
-
+    from hetu_data.daily_cutover import require_active_writer
     from hetu_data.updates import validate_update_plan
 
     validate_update_plan(plan)
     # Submission coordination must not contend with the resident data writer.
     # Closing the handle releases this short cross-process/thread mutex.
-    with (tasks.root / "submission.lock").open("a+b") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    with maintenance_submission_lock(tasks.root):
+        require_active_writer(tasks.root)
         with tasks._connect() as conn:
             row = conn.execute(
                 'SELECT definition_id FROM submissions WHERE submission_id = ?',
@@ -346,4 +370,4 @@ def submit_update_plan(tasks, plan: dict, submission_id: str) -> JobRecord:
                 raise ValueError('submission already bound to a different plan')
         else:
             definition_id = tasks.save_definition('maintenance', plan)
-        return JobService(tasks).submit(definition_id, submission_id)
+        return JobService(tasks)._submit(definition_id, submission_id)
