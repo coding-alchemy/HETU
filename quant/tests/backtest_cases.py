@@ -477,9 +477,10 @@ def build_case_store(
     for evidence_ref in case.get("evidence_refs", ()):  # type: ignore[union-attr]
         (evidence_dir / str(evidence_ref)).write_bytes(_evidence_content(str(evidence_ref)))
     manifest_path = tmp_path / "manifest.json"
-    manifest_path.write_text(
-        json.dumps({"mode": "free", "items": items}, ensure_ascii=False), encoding="utf-8"
-    )
+    document = {"mode": "free", "items": items}
+    if case.get("request"):
+        document["request"] = case["request"]
+    manifest_path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
     ref = store.import_files(manifest_path, tuple(files))
     return store, ref
 

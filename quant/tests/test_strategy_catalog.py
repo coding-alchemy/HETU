@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+
 from hetu_quant import backtest_reporting
 from hetu_quant.strategy_catalog import import_strategy_evidence, list_strategy_assets, read_strategy_asset
 
@@ -320,6 +321,8 @@ def test_selected_release_header_uses_original_evaluation_and_failed_trials(tmp_
                "economic_status": "not_evaluated", "detail": "archive fixture failure"}
     ledger.write_text(json.dumps(failure) + "\n")
     failed_release = backtest_reporting.publish_research_handoff(root, "phase2-lowvol", "failed")
+    truncated_release = failed_release.with_name("truncated.zip")
+    truncated_release.write_bytes(original_release.read_bytes()[:12])
 
     later_run = root / "backtests/later"
     later_run.mkdir()
@@ -341,9 +344,22 @@ def test_selected_release_header_uses_original_evaluation_and_failed_trials(tmp_
 
     def header_status():
         assert not app.exception
-        return json.loads(app.json[0].value)["statuses"]
+        header = json.loads(app.json[0].value)
+        statuses = header["summary"]["statuses"]
+        headline = next(item.value for item in app.markdown if item.value.startswith("**主结论**"))
+        assert statuses["economic_status"] in headline
+        if statuses.get("trial_id"):
+            assert statuses["trial_id"] in headline
+        return statuses
 
-    assert header_status()["economic_status"] == "met"
+    # 实时页首只由 final_main 的末次记录决定；容量试验的 met 不得覆盖主结论。
+    assert header_status()["economic_status"] == "not_evaluated"
+    live_main = json.loads(app.json[0].value)["summary"]["statuses"]
+    assert (live_main["trial_id"], live_main["execution_status"], live_main["economic_status"]) == (
+        "final_main", "failed", "not_evaluated",
+    )
+    next(box for box in app.selectbox if box.label == "研究发布物").set_value(truncated_release).run()
+    assert not app.exception and any("truncated.zip" in item.value for item in app.error)
     next(box for box in app.selectbox if box.label == "研究发布物").set_value(original_release).run()
     assert header_status().items() >= evaluation.items()
     assert header_status()["trial_id"] == "final_main"
@@ -393,8 +409,9 @@ def test_selected_release_separates_final_main_diagnostics_and_latest_failure(tm
     next(box for box in app.selectbox if box.label == "研究发布物").set_value(final_release).run()
     assert not app.exception
     header = json.loads(app.json[0].value)
-    assert header["statuses"].items() >= main_evaluation.items()
-    assert header["statuses"]["trial_id"] == "final_main"
+    assert header["summary"]["statuses"].items() >= main_evaluation.items()
+    assert header["summary"]["statuses"]["trial_id"] == "final_main"
+    assert any("主试验 final_main" in item.value and "经济状态 met" in item.value for item in app.markdown)
     assert {entry["trial_id"] for entry in header["diagnostics"]} == {"final_double_costs", "final_capacity"}
     assert all(entry.items() >= diagnostic.items() for entry in header["diagnostics"])
     assert header["latest_failure"]["trial_id"] == "dev_neighbor_42"
@@ -404,22 +421,263 @@ def test_selected_release_separates_final_main_diagnostics_and_latest_failure(tm
     next(box for box in app.selectbox if box.label == "研究发布物").set_value(dev_release).run()
     assert not app.exception
     header = json.loads(app.json[0].value)
-    assert header["statuses"]["trial_id"] == "final_main"
-    assert header["statuses"]["status"] == "missing"
-    assert header["statuses"]["economic_status"] == "not_evaluated"
+    assert header["summary"]["statuses"]["trial_id"] == "final_main"
+    assert header["summary"]["statuses"]["status"] == "missing"
+    assert header["summary"]["statuses"]["economic_status"] == "not_evaluated"
     assert [entry["trial_id"] for entry in header["development_validation"]] == ["dev_benchmark", "dev_main"]
     assert all(entry.items() >= diagnostic.items() for entry in header["development_validation"])
     assert header["diagnostics"] == []
     assert header["latest_failure"] is None
 
 
+def _publish_cli_account(root, run_id, trial_id, evaluation=None):
+    """按冻结 CLI 定义手写已发布账户；evaluation 为 None 时不发布本次评价。"""
+    run = root / "backtests" / run_id
+    run.mkdir(parents=True)
+    (run / "backtest.json").write_text(json.dumps({
+        "run_id": run_id, "status": "complete", "definition": _phase2_cli_definition(trial_id),
+    }))
+    if evaluation is not None:
+        (run / "evaluation.json").write_text(json.dumps(evaluation))
+    return {"trial_id": trial_id, "run_id": run_id, "status": "complete"}
+
+
+def _live_strategy_page(root):
+    from streamlit.testing.v1 import AppTest
+
+    app = AppTest.from_string(
+        "from pathlib import Path\nfrom hetu_quant.ui.strategy_page import render_strategy_page\n"
+        f"render_strategy_page(Path({str(root)!r}), None)"
+    ).run()
+    app.selectbox(key="strategy_asset").set_value("low_volatility").run()
+    assert not app.exception
+    return app
+
+
+def test_live_main_ignores_diagnostic_order(tmp_path):
+    main_evaluation = {"execution_status": "complete", "research_status": "evaluated",
+                       "research_conclusion": "fail", "economic_status": "not_met"}
+    capacity_evaluation = {"execution_status": "complete", "research_status": "evaluated",
+                           "research_conclusion": "pass", "economic_status": "met"}
+    failure = {"trial_id": "final_main", "run_id": None, "status": "failed",
+               "economic_status": "not_evaluated", "detail": "synthetic main failure"}
+
+    def root_with(name, rows, *, append_failure=False):
+        root = tmp_path / name
+        root.mkdir()
+        main_row = _publish_cli_account(root, "main-run", "final_main", main_evaluation)
+        capacity_row = _publish_cli_account(root, "capacity-run", "final_capacity", capacity_evaluation)
+        ordered = {"main": main_row, "capacity": capacity_row}
+        _write_phase2_trials(root, [ordered[key] for key in rows])
+        if append_failure:
+            with (root / "research/phase2-lowvol/trials.jsonl").open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(failure) + "\n")
+        return root
+
+    def read(app):
+        assert not app.exception
+        header = json.loads(app.json[0].value)
+        detail = app.dataframe[0].value
+        return header, detail
+
+    # 1) 主试验在前、容量在后：页首取主试验，包内 ZIP 同结论。
+    base = root_with("base", ["main", "capacity"])
+    original = backtest_reporting.publish_research_handoff(base, "phase2-lowvol", "original")
+    app = _live_strategy_page(base)
+    header, detail = read(app)
+    main = header["summary"]["statuses"]
+    assert (main["research_conclusion"], main["economic_status"]) == ("fail", "not_met")
+    live = header["summary"]["statuses"]
+    assert (live["trial_id"], live["run_id"], live["research_conclusion"], live["economic_status"]) == (
+        "final_main", "main-run", "fail", "not_met")
+    capacity = next(row for row in header["summary"]["diagnostics"] if row["trial_id"] == "final_capacity")
+    assert (capacity["research_conclusion"], capacity["economic_status"]) == ("pass", "met")
+    assert set(detail["trial_id"]) == {"final_main", "final_capacity"}
+    for box in app.selectbox:
+        if box.label == "研究发布物":
+            box.set_value(original).run()
+    archived = json.loads(app.json[0].value)["summary"]["statuses"]
+    assert (archived["research_conclusion"], archived["economic_status"]) == ("fail", "not_met")
+
+    # 2) 颠倒写入顺序：容量在前不得覆盖主结论。
+    reversed_root = root_with("reversed", ["capacity", "main"])
+    header, detail = read(_live_strategy_page(reversed_root))
+    main = header["summary"]["statuses"]
+    assert (main["research_conclusion"], main["economic_status"]) == ("fail", "not_met")
+    live = header["summary"]["statuses"]
+    assert (live["trial_id"], live["research_conclusion"], live["economic_status"]) == (
+        "final_main", "fail", "not_met")
+    assert list(detail["trial_id"]) == ["final_capacity", "final_main"]
+
+    # 3) 去掉主试验：只有容量记录时主结论显示未完成。
+    absent_root = root_with("absent", ["capacity"])
+    header, _ = read(_live_strategy_page(absent_root))
+    absent = header["summary"]["statuses"]
+    assert absent["status"] == "missing" and absent["economic_status"] == "not_evaluated"
+
+    # 4) 同一主试验追加无运行号失败：末次记录决定主结论，容量仍单独列出。
+    failed_root = root_with("failed", ["main", "capacity"], append_failure=True)
+    header, detail = read(_live_strategy_page(failed_root))
+    live = header["summary"]["statuses"]
+    assert (live["execution_status"], live["economic_status"]) == ("failed", "not_evaluated")
+    assert (live["trial_id"], live["execution_status"], live["economic_status"]) == (
+        "final_main", "failed", "not_evaluated")
+    assert live["detail"] == "synthetic main failure"
+    capacity = next(row for row in header["summary"]["diagnostics"] if row["trial_id"] == "final_capacity")
+    assert (capacity["research_conclusion"], capacity["economic_status"]) == ("pass", "met")
+    assert failure["detail"] in set(detail["detail"].dropna())
+
+
+def test_latest_main_keeps_evidence_gap(tmp_path):
+    main_evaluation = {"execution_status": "complete", "research_status": "evaluated",
+                       "research_conclusion": "pass", "economic_status": "met"}
+    passing = {"execution_status": "complete", "research_status": "evaluated",
+               "research_conclusion": "pass", "economic_status": "met"}
+
+    def branch(name, *, account_trial, account_evaluation, expected_issue, row_identity=None):
+        root = tmp_path / name
+        root.mkdir()
+        first_run_id = "main-first"
+        _write_phase2_trials(root, [_publish_cli_account(root, first_run_id, "final_main", main_evaluation)])
+        app = _live_strategy_page(root)
+        first = json.loads(app.json[0].value)["summary"]["statuses"]
+        assert (first["research_conclusion"], first["economic_status"]) == ("pass", "met")
+        # 冲突或缺评价出现前保存正常 ZIP；发布门禁不得为构造反例放宽。
+        archived_path = backtest_reporting.publish_research_handoff(root, "phase2-lowvol", "original")
+        last_run_id = "main-second"
+        _publish_cli_account(root, last_run_id, account_trial, account_evaluation)
+        ledger = root / "research/phase2-lowvol/trials.jsonl"
+        with ledger.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"trial_id": "final_main", "run_id": last_run_id,
+                                     "status": "complete", **(row_identity or {})}) + "\n")
+        app.run()
+        assert not app.exception
+        header = json.loads(app.json[0].value)
+        latest = header["summary"]["statuses"]
+        assert (latest["trial_id"], latest["run_id"]) == ("final_main", last_run_id)
+        assert (latest["research_conclusion"], latest["economic_status"]) == ("unknown", "unknown")
+        assert expected_issue in latest["issue"]
+        assert expected_issue in json.dumps(header, ensure_ascii=False)
+        assert any(expected_issue in item.value for item in app.markdown)
+        # 执行状态单列显示；完成但未评价/冲突的主试验在普通页面可见。
+        execution = [item.value for item in app.markdown if "主试验执行状态" in item.value]
+        assert execution and "complete" in execution[0]
+        main_line = next(item.value for item in app.markdown if item.value.startswith("**主结论**"))
+        assert "complete" not in main_line
+        detail = app.dataframe[0].value
+        latest_detail = detail.loc[detail["run_id"] == last_run_id]
+        assert len(latest_detail) == 1 and expected_issue in latest_detail.iloc[0]["issue"]
+
+        for box in app.selectbox:
+            if box.label == "研究发布物":
+                box.set_value(archived_path).run()
+        assert not app.exception
+        archived = json.loads(app.json[0].value)["summary"]["statuses"]
+        assert (archived["run_id"], archived["research_conclusion"], archived["economic_status"]) == (
+            first_run_id, "pass", "met")
+        for box in app.selectbox:
+            if box.label == "研究发布物":
+                box.set_value(None).run()
+        assert not app.exception
+        assert json.loads(app.json[0].value)["summary"]["statuses"] == latest
+
+    # 先 pass/met，随后末次记录归属无法解析：不得回退到早先通过。
+    branch("conflict", account_trial="final_capacity", account_evaluation=passing,
+           expected_issue="归属冲突", row_identity={"strategy_id": "universe_vw"})
+    branch("missing-evaluation", account_trial="final_main", account_evaluation=None,
+           expected_issue="缺本次评价")
+
+
+def _blocked_development_row(detail="synthetic qualification gap"):
+    return {"trial_id": "dev_main", "phase": "development_validation", "run_id": None,
+            "kind": "candidate", "status": "blocked", "economic_status": "not_evaluated",
+            "detail": detail}
+
+
+def test_blocked_progress_survives_final_main_and_stays_separate(tmp_path):
+    """研究进度沿用受阻状态筛选；主结论必须单列，不覆盖进度也不回填。"""
+    passing = {"execution_status": "complete", "research_status": "evaluated",
+               "research_conclusion": "pass", "economic_status": "met"}
+    _write_phase2_trials(tmp_path, [
+        _blocked_development_row(),
+        _publish_cli_account(tmp_path, "main-run", "final_main", passing),
+    ])
+
+    matches = list_strategy_assets(tmp_path, research_status="blocked")
+    assert [row["strategy_id"] for row in matches] == ["low_volatility"]
+    item = read_strategy_asset(tmp_path, "low_volatility")
+    assert item["statuses"]["research_status"] == "blocked"
+    assert item["statuses"]["economic_status"] == "not_evaluated"
+    main = item["summary"]["statuses"]
+    assert (main["trial_id"], main["research_conclusion"], main["economic_status"]) == (
+        "final_main", "pass", "met")
+
+    app = _live_strategy_page(tmp_path)
+    header = json.loads(app.json[0].value)
+    assert header["statuses"]["research_status"] == "blocked"
+    assert header["summary"]["statuses"]["trial_id"] == "final_main"
+    assert any("研究进度" in item.value and "dev_main" in item.value for item in app.markdown)
+    assert any(item.value.startswith("**主结论**") and "final_main" in item.value
+               for item in app.markdown)
+
+
+def test_strategy_page_shows_blocked_development_progress(tmp_path):
+    """尚无 final_main 时，开发与验证受阻及原因必须出现在普通页面。"""
+    reason = "synthetic qualification gap"
+    _write_phase2_trials(tmp_path, [_blocked_development_row(reason)])
+
+    assert [row["strategy_id"] for row in list_strategy_assets(tmp_path, research_status="blocked")] == [
+        "low_volatility"]
+    app = _live_strategy_page(tmp_path)
+    header = json.loads(app.json[0].value)
+    assert header["summary"]["statuses"]["status"] == "missing"
+    assert header["summary"]["statuses"]["economic_status"] == "not_evaluated"
+    assert any("开发与验证受阻" in item.value and reason in item.value for item in app.markdown)
+
+
+def test_archive_summary_keeps_latest_main_conflict_and_missing_evaluation():
+    """历史发布摘要同样以末次记录占位：冲突或缺评价不得回退到早先 pass/met。"""
+    passing = {"execution_status": "complete", "research_status": "evaluated",
+               "research_conclusion": "pass", "economic_status": "met"}
+    first = {"trial_id": "final_main", "run_id": "first", "status": "complete"}
+    first_run = {"trial_id": "final_main", "strategy_id": "low_volatility"}
+
+    def payload(trials, runs):
+        return {
+            "manifest": {"study_id": "phase2-lowvol", "runs": runs, "files": []},
+            "trials": trials,
+            "runs": {"first": {"evaluation": passing}, "second": {"evaluation": {}}},
+        }
+
+    conflict = {"trial_id": "final_main", "run_id": "second", "status": "complete",
+                "strategy_id": "universe_vw"}
+    summary = backtest_reporting.research_handoff_summary(
+        Path("unused.zip"), payload([first, conflict], {"first": first_run}), "low_volatility")
+    latest = summary["statuses"]
+    assert (latest["trial_id"], latest["run_id"]) == ("final_main", "second")
+    assert (latest["research_conclusion"], latest["economic_status"]) == ("unknown", "unknown")
+    assert "归属冲突" in latest["issue"]
+
+    missing = {"trial_id": "final_main", "run_id": "second", "status": "complete"}
+    summary = backtest_reporting.research_handoff_summary(
+        Path("unused.zip"),
+        payload([first, missing], {"first": first_run,
+                                   "second": {"trial_id": "final_main", "strategy_id": "low_volatility"}}),
+        "low_volatility")
+    latest = summary["statuses"]
+    assert (latest["trial_id"], latest["run_id"]) == ("final_main", "second")
+    assert (latest["research_conclusion"], latest["economic_status"]) == ("unknown", "unknown")
+    assert "缺本次评价" in latest["issue"]
+
+
 @pytest.mark.parametrize("variant", ["complete", "missing_row", "nan", "missing_exposure", "missing_months"])
 def test_published_pressure_and_market_use_separate_accounts(tmp_path, monkeypatch, variant):
     import numpy as np
+    from streamlit.testing.v1 import AppTest
+
     from hetu_quant import backtest
     from hetu_quant.backtest_evaluation import evaluate_backtest
     from hetu_quant.backtest_models import BacktestRef, backtest_definition_from_dict
-    from streamlit.testing.v1 import AppTest
 
     start, end = (_phase2_cli_definition("final_main")[key] for key in ("start", "end"))
     sessions = [day.date().isoformat() for day in pd.bdate_range(start, end)]
@@ -573,10 +831,11 @@ def test_published_pressure_and_market_use_separate_accounts(tmp_path, monkeypat
 def test_published_evaluation_uses_expected_boundary_for_every_metric(
     tmp_path, monkeypatch, restore, through, calendar_status, stale_mark,
 ):
+    from streamlit.testing.v1 import AppTest
+
     from hetu_quant.backtest import TABLE_COLUMNS, _write_publish
     from hetu_quant.backtest_evaluation import evaluate_backtest
     from hetu_quant.backtest_models import BacktestRef
-    from streamlit.testing.v1 import AppTest
 
     strategy, trial, run_id, study = "boundary-candidate", "slice-trial", "slice-run", "boundary-study"
     asset = tmp_path / "asset.json"
@@ -719,3 +978,21 @@ def test_study_release_preserves_attachment_permission(tmp_path):
     mixed = next(item for item in manifest["attachments"]
                  if item["strategy_id"] == "shareable" and item["scope"] == "notes.md")
     assert mixed["restriction"] == "仅限本地查阅，禁止导出附件"
+
+
+def test_catalog_evidence_without_adapter(tmp_path):
+    from streamlit.testing.v1 import AppTest
+
+    test_strategy_import_preserves_trials_without_execution(tmp_path)
+    store = tmp_path / "store"
+    page = AppTest.from_string(
+        "from pathlib import Path\nfrom hetu_quant.ui.strategy_page import render_strategy_page\n"
+        f"render_strategy_page(Path({str(store)!r}), None)"
+    ).run()
+    page.selectbox(key="strategy_asset").set_value("synthetic_case").run()
+    assert any(element.value == "Synthetic" for element in page.subheader)
+    assert any("证据可读，尚无执行适配" in element.value for element in page.info)
+    assert not any(button.key == "strategy_configure" for button in page.button)
+    page.selectbox(key="strategy_attachment").set_value("strategy.py").run()
+    assert not page.exception
+    assert not (tmp_path / "unexpected.txt").exists()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections import defaultdict
 from dataclasses import asdict
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -24,6 +25,7 @@ from hetu_data.models import DailyRef, LibraryRef
 from hetu_quant.backtest_data import (
     _SIGNAL_USE,
     CN,
+    SIGNAL_LOOKBACK_MONTHS,
     _calendar_flags,
     _complete_month_ends,
     _permission_sources,
@@ -41,11 +43,30 @@ _RESULT_KIND = "after_close"
 _OBS = ("code", "date", "open_raw", "high_raw", "low_raw", "close_raw", "volume_shares", "amount_cny",
         "product_id", "source_ref")
 _OBSERVATION_REVISION_FIELDS = (*_OBS[2:8], "revised_published_at")
+_TARGET_REVISION_FIELDS = ("rank", "signal_value", "target_weight")
 _OBSERVATION_USE = "daily_archive"
 _OBSERVATION_AUXILIARIES = ("calendar", "security_status", "security_events", "securities")
 _OBSERVATION_METRICS = dict(raw_change=("close_raw", 2), amount_median_20d=("amount_cny", 20),
                             raw_volatility_60d=("close_raw", 61))
 _RULE = "37个完整月末形成36个月税前总收益；样本标准差、最低十分位、并列按代码、收盘时点市值加权"
+SAMPLE_NATURE = "离线合成样例"
+ORDINARY_NATURE = "已发布本地输入"
+MIXED_NATURE = "混合来源"
+UNPROVED_NATURE = "来源性质待证"
+_SOURCE_TABLES = ("daily_bars", *_OBSERVATION_AUXILIARIES, "historical_securities", "corporate_actions",
+                  "market_cap", "knowledge_evidence", "boards", "memberships", "index_bars", "theme_library")
+# The reasons read_low_volatility_inputs records when it returns before the signal-table loop.
+_SIGNAL_EARLY_REASONS = {"未证实 37 个连续完整月末", "独立历史普通股原池及覆盖分母未证"}
+# The daily projection only counts rows the generation actually reads for one of these purposes.
+_DAILY_NATURE_SCOPES = {
+    "calendar": (_OBSERVATION_USE, _SIGNAL_USE),
+    "daily_bars": (_OBSERVATION_USE, _SIGNAL_USE),
+    "security_status": (_OBSERVATION_USE, _SIGNAL_USE),
+    "knowledge_evidence": (_OBSERVATION_USE, _SIGNAL_USE),
+    "historical_securities": (_SIGNAL_USE,),
+    "corporate_actions": (_SIGNAL_USE,),
+    "market_cap": (_SIGNAL_USE,),
+}
 
 
 def _json_records(frame):
@@ -72,9 +93,218 @@ def _frozen_after_close(ref):
 
 def read_after_close(ref: ResultRef) -> dict:
     result = _frozen_after_close(ref)
+    inputs = _reopen_target_disclosure(result)
     _reopen_observations(result)
-    _reopen_observation_revisions(ref, result)
+    _reopen_revisions(ref, result)
+    _reopen_nature(result, inputs=inputs)
+    _reopen_previous_disclosure(ref, result)
+    result.pop("_signal_basis", None)
+    if result.get("previous"):
+        result["previous"].pop("_signal_basis", None)
     return result
+
+
+_PREVIOUS_LIMIT = "当前权限不许披露上期目标与权重"
+_PREVIOUS_LIMIT_NATURE = "当前权限不许证明上期来源性质，上期目标与权重不予披露"
+_PREVIOUS_DIFFERENT = "原发布引用了不同性质的上期，不能作为同类比较"
+_TARGET_LIMIT = "当前许可不能核实原信号的依据"
+
+
+def _signal_basis(inputs, targets):
+    """Record the facts needed to authorize disclosure of the frozen signal."""
+    def rows(frame, fields):
+        return sorted(_json_records(frame.reindex(columns=fields)),
+                      key=lambda row: json.dumps(row, sort_keys=True))
+
+    selected = {row["code"] for row in targets}
+    caps = inputs.market_cap
+    return dict(
+        month_ends=list(inputs.month_ends), pool_size=inputs.pool_size,
+        closes=rows(inputs.closes, ("code", "target_code", "date", "close_raw")),
+        identities=rows(inputs.identities, ("code", "valid_from", "valid_to", "identity_id", "active", "source_ref")),
+        actions=rows(inputs.actions, ("code", "target_code", "ex_date", "action_type", "m", "d")),
+        market_cap=rows(caps[caps["code"].isin(selected)] if not caps.empty else caps,
+                        ("code", "date", "market_cap_cny")),
+        gaps=_json_records(pd.DataFrame(inputs.gaps)),
+    )
+
+
+def _reference_store(source):
+    root = Path(source["root"])
+    kind = source["kind"]
+    if not root.is_dir() or kind == "daily" and not (root / "catalog.sqlite").is_file():
+        raise FileNotFoundError(root)
+    if kind == "daily":
+        fixed = DailyRef(root, source["root_id"], source["sequence"])
+    else:
+        fixed = {"library": LibraryRef, "snapshot": SnapshotRef}[kind](source["id"], root)
+    return DataStore(root), fixed
+
+
+def _legacy_signal_fields_readable(store, fixed, inputs):
+    from hetu_quant.backtest_data import _purpose_allowed
+    from hetu_quant.factors.sources import _permission_fields
+
+    # Legacy signal table reads can return whole rows, so verify their field grants separately.
+    fields = {
+        "calendar": {"date", "is_trading_day", "product_id"},
+        "daily_bars": {"code", "date", "close_raw", "product_id", "source_ref"},
+        "historical_securities": {"code", "valid_from", "valid_to", "listed", "market", "board",
+                                  "evidence_ref", "source_ref"},
+        "knowledge_evidence": {"table_name", "record_key", "revision_id", "supersedes", "published_at",
+                               "verified", "evidence_ref", "sha256"},
+        "market_cap": {"code", "date", "market_cap_cny", "available_at"},
+    }
+    if not inputs.actions.empty:
+        fields["corporate_actions"] = {"code", "ex_date", "action_type", "m", "d", "available_at"}
+    if any(gap.get("reason") == "月末有证停牌" for gap in inputs.gaps):
+        fields["security_status"] = {"code", "date", "is_suspended"}
+    for table, required in fields.items():
+        for owner, _member, manifest in selected_snapshot_assets(store, fixed, table):
+            for entry in manifest["table_files"]:
+                if entry["table"] != table:
+                    continue
+                product = entry["product_id"]
+                if not _purpose_allowed(owner, manifest, table, product, _SIGNAL_USE):
+                    continue
+                allowed = _permission_fields(owner, manifest, table, product)
+                if allowed is not None and not required <= allowed:
+                    return False
+    return True
+
+
+def _signal_targets_readable(store, fixed, inputs, frozen, targets) -> bool:
+    """Check recorded factual dependencies using the original close, without generating a new signal."""
+    if (inputs.day_kind != "month_end" or len(inputs.month_ends) != SIGNAL_LOOKBACK_MONTHS + 1
+            or inputs.pool_size is None or inputs.closes.empty
+            or any(row.get("blocking", True) for row in inputs.gaps)):
+        return False
+    if not isinstance(fixed, DailyRef) and not _legacy_signal_fields_readable(store, fixed, inputs):
+        return False
+    if (cutoff := frozen.get("cutoff")) and inputs.cutoff != datetime.fromisoformat(cutoff):
+        return False
+    if basis := frozen.get("_signal_basis"):
+        return basis == _signal_basis(inputs, targets)
+
+    # Older releases have no separate basis. Verify their recorded input evidence when present
+    # and require direct proof for every prior holding. A new input gap cannot certify disclosure.
+    for key, frame in (("close_evidence", inputs.closes), ("identity_evidence", inputs.identities)):
+        if key in frozen and frozen[key] != _json_records(frame):
+            return False
+    historical_gaps = (frozen.get("target") or {}).get("gaps", ())
+    if any(row not in historical_gaps for row in _json_records(pd.DataFrame(inputs.gaps))):
+        return False
+    identities = {(row.code, row.identity_id, row.source_ref)
+                  for row in inputs.identities.itertuples() if row.active}
+    caps = set(inputs.market_cap.get("code", ()))
+    return bool(targets) and all(
+        (row["code"], row["identity_id"], row["source_ref"]) in identities and row["code"] in caps
+        for row in targets
+    )
+
+
+def _reopen_target_disclosure(result):
+    """The original publication has the same current read boundary as its frozen references."""
+    target = result["target"]
+    if target["status"] != "ready":
+        return None
+    inputs = None
+    try:
+        store, fixed = _reference_store(result["source"])
+        inputs = read_low_volatility_inputs(store, fixed, signal_date=date.fromisoformat(result["signal_date"]))
+        if _signal_targets_readable(store, fixed, inputs, result, target["targets"]):
+            return inputs
+    except (AccessDenied, OSError, ValueError, KeyError, TypeError, SnapshotTamperedError):
+        pass
+    target.update(targets=[], candidates=[], gaps=[], pool_size=None, executable_from=None,
+                  restricted_reason=_TARGET_LIMIT)
+    result["changes"] = []
+    result["coverage"]["pool_size"] = None
+    return inputs
+
+
+def _reopen_previous_disclosure(ref, result):
+    """Project the previous details and every change that could re-derive them under current permissions."""
+    previous = result.get("previous")
+    if not previous:
+        return
+    try:
+        identifier = previous.get("result_id")
+        day = date.fromisoformat(previous["signal_date"])
+        legacy_source_id = None
+        if previous["origin"] == "saved" and identifier:
+            frozen = _frozen_after_close(ResultRef(identifier, ref.root, "limited"))
+            if (frozen["signal_date"] != str(day) or frozen["target"]["status"] != "ready"
+                    or frozen["target"]["targets"] != previous["targets"]):
+                raise ValueError("上期信号与原发布不一致")
+            source = frozen["source"]
+        elif previous["origin"] == "recomputed" and not identifier:
+            frozen = previous
+            original = result["source"]
+            if "input" in previous:
+                source = previous["input"]
+                if not isinstance(source, dict):
+                    raise ValueError("上期信号固定来源无效")
+                if source.get("root") is None and (source["id"], source["kind"]) == (original["id"], original["kind"]):
+                    source = dict(source, root=original["root"])
+            else:
+                # c7f7461 recomputed against the enclosing release's fixed input.
+                legacy_source_id = previous["source_id"]
+                if not legacy_source_id or not original["root"]:
+                    raise ValueError("旧版回算缺少固定来源")
+                source = original
+        else:
+            raise ValueError("上期信号缺少固定来源")
+        store, fixed = _reference_store(source)
+        fixed_input = _fixed_input(fixed)
+        if legacy_source_id is not None:
+            from hetu_quant.daily_research import daily_id
+
+            expected_source_id = daily_id(fixed) if isinstance(fixed, DailyRef) else fixed_input["id"]
+            if legacy_source_id != expected_source_id or source["id"] != fixed_input["id"]:
+                raise ValueError("旧版回算与原发布固定来源不一致")
+        inputs = read_low_volatility_inputs(store, fixed, signal_date=day)
+        previous_nature = input_nature(store, fixed, day, inputs=inputs)
+        if previous_nature == UNPROVED_NATURE:
+            reason = _PREVIOUS_LIMIT_NATURE
+        elif not _signal_targets_readable(store, fixed, inputs, frozen, previous["targets"]):
+            reason = _PREVIOUS_LIMIT
+        else:
+            own = (result.get("data_nature_review") or {}).get("current") or result.get("data_nature")
+            if own in {ORDINARY_NATURE, SAMPLE_NATURE} and previous_nature != own:
+                result["previous"] = {
+                    **previous, "data_nature": previous_nature, "input": fixed_input,
+                    "non_comparable_reason": _PREVIOUS_DIFFERENT, "historical": True,
+                }
+                result["changes"] = [
+                    {**row, "historical": True, "comparison_status": _PREVIOUS_DIFFERENT}
+                    for row in result.get("changes", ())
+                ]
+            else:
+                previous.setdefault("data_nature", previous_nature)
+                previous.setdefault("input", fixed_input)
+            return
+    except (AccessDenied, OSError, ValueError, KeyError, TypeError, SnapshotTamperedError):
+        reason = _PREVIOUS_LIMIT
+    result["previous"] = {**previous, "targets": [], "restricted_reason": reason}
+    if "input" not in previous:
+        result["previous"].pop("source_id", None)
+    result["changes"] = [
+        dict(code=row["code"], weight=row["weight"], change="受限", prior_code=None, prior_weight=None, reason=reason)
+        for row in result.get("changes", ()) if row.get("weight") is not None
+    ]
+
+
+def _reopen_nature(result, *, inputs=None):
+    """Show the frozen label next to what the current fixed source still proves; original bytes stay."""
+    original = result.get("data_nature")
+    try:
+        store, fixed = _reference_store(result["source"])
+        day = date.fromisoformat(result["trade_date"])
+        current = input_nature(store, fixed, day, inputs=inputs)
+    except (AccessDenied, OSError, ValueError, KeyError, TypeError, SnapshotTamperedError):
+        current = UNPROVED_NATURE
+    result["data_nature_review"] = dict(original=original, current=current)
 
 
 def _reopen_observations(result, *, alternate_root=None):
@@ -690,16 +920,17 @@ def _reopen_legacy_conflicts(result):
             gap["source_limit"] = "部分冲突凭据或字段当前不可查阅"
 
 
-def _reopen_observation_revisions(ref, result):
-    changes = [change for change in result.get("revision_changes", ())
-               if change["field"] in _OBSERVATION_REVISION_FIELDS]
-    if not changes:
+def _reopen_revisions(ref, result):
+    all_changes = result.get("revision_changes", ())
+    if not all_changes:
         return
+    changes = [row for row in all_changes if row["field"] in _OBSERVATION_REVISION_FIELDS]
+    target_changes = [row for row in all_changes if row["field"] in _TARGET_REVISION_FIELDS]
     try:
         original = _frozen_after_close(ResultRef(result["revision_of"], ref.root, "limited"))
     except (OSError, ValueError, KeyError, TypeError):
         original = {}
-    if original:
+    if original and changes:
         _reopen_observations(original, alternate_root=result["source"]["root"])
         if limit := original.get("observation_source_limit"):
             result["revision_source_limit"] = limit
@@ -714,6 +945,13 @@ def _reopen_observation_revisions(ref, result):
     for change in changes:
         if (change["code"], change["date"]) not in visible_coordinates:
             change["code"] = change["date"] = None
+    if target_changes:
+        if original:
+            _reopen_target_disclosure(original)
+        if (not original or original["target"].get("restricted_reason")
+                or result["target"].get("restricted_reason")):
+            result["revision_signal_limit"] = _TARGET_LIMIT
+            result["revision_changes"] = [row for row in all_changes if row["field"] not in _TARGET_REVISION_FIELDS]
 
 
 def _public_result_docs(root):
@@ -746,6 +984,139 @@ def _sources(store, source, tables):
                 seen[key] = dict(root=key[0], snapshot_id=ref.snapshot_id, table=table, product_id=product,
                                  sources=sources, fee_class=owner.product(product).get("fee_class"))
     return list(seen.values())
+
+
+def _classify_nature(marks) -> str:
+    """No sample declaration anywhere stays ordinary; all sample is a sample; anything else is mixed."""
+    declared = list(marks)
+    sample = sum(1 for mark in declared if mark == SAMPLE_NATURE)
+    if not sample:
+        return ORDINARY_NATURE
+    return SAMPLE_NATURE if sample == len(declared) else MIXED_NATURE
+
+
+def _adopted_daily_members(store, source, trade_date: date, inputs=None) -> set:
+    """Member coordinates the generation actually adopts, taken from the same production reads and scope."""
+    from hetu_data.daily_read import read_daily_facts
+    from hetu_data.daily_store import ACTION_ID_FIELDS
+
+    if inputs is None:
+        inputs = read_low_volatility_inputs(store, source, signal_date=trade_date)
+    cutoff = inputs.cutoff
+    observation_start = (pd.Timestamp(trade_date) - pd.DateOffset(years=1)).date()
+    members = set()
+
+    def adopt(table, purpose, columns, *, start, end, codes=(), as_of=None, **extra):
+        result = read_daily_facts(store, source, table, codes=codes, start=start, end=end, columns=columns,
+                                  purpose=purpose, as_of=as_of, attest=True, **extra)
+        found = set()
+        for record in result.get("attested_records", ()):
+            for evidence in (record.get("field_evidence") or {}).values():
+                for member in evidence.get("members", ()):
+                    found.add((table, member["day"], member["sequence"], member["ordinal"]))
+        return result, found
+
+    # The signal calendar is the one read every signal attempt makes.
+    members |= adopt("calendar", _SIGNAL_USE, ("date", "is_trading_day", "product_id"),
+                     start=date.min, end=date.max, as_of=cutoff, calendar_market="")[1]
+    # The remaining signal tables are read only after every production precondition before the
+    # signal-table loop: a complete month end, 37 consecutive complete month ends and the roster.
+    if inputs.month_ends and not any(gap.get("reason") in _SIGNAL_EARLY_REASONS for gap in inputs.gaps):
+        for table in ("historical_securities", "knowledge_evidence", "security_status", "corporate_actions"):
+            columns = tuple(TABLE_SCHEMAS[table]["columns"])
+            extras = ACTION_ID_FIELDS if table == "corporate_actions" else ()
+            members |= adopt(table, _SIGNAL_USE, (*columns, *extras), start=date(1900, 1, 1), end=trade_date,
+                             as_of=cutoff, axis="ex_date" if table == "corporate_actions" else None)[1]
+        if not inputs.market_cap.empty:
+            codes = tuple(sorted(set(inputs.market_cap["code"])))
+            members |= adopt("market_cap", _SIGNAL_USE, ("code", "date", "market_cap_cny"),
+                             start=trade_date, end=trade_date, codes=codes, as_of=cutoff)[1]
+        if not inputs.closes.empty:
+            codes = tuple(sorted(set(inputs.closes["code"].dropna())))
+            members |= adopt("daily_bars", _SIGNAL_USE,
+                             ("code", "date", "close_raw", "product_id", "source_ref"),
+                             start=date.fromisoformat(inputs.month_ends[0]), end=trade_date, codes=codes,
+                             as_of=cutoff)[1]
+    # The observation scope, exactly as _read_observations reads it, including its fallback start.
+    observed = daily_codes(store, source, start=date(1900, 1, 1), end=trade_date)
+    bars, found = adopt("daily_bars", _OBSERVATION_USE, _OBS, start=observation_start, end=trade_date,
+                        codes=observed, attest_conflicts=True)
+    if bars["rows"].empty and observed:
+        bars, found = adopt("daily_bars", _OBSERVATION_USE, _OBS, start=date(1900, 1, 1), end=trade_date,
+                            codes=observed, attest_conflicts=True)
+    members |= found
+    valid = bars["rows"][bars["rows"][list(_OBS[2:8])].notna().any(axis=1)]
+    actual = str(valid.date.max()) if not valid.empty else None
+    if actual:
+        members |= adopt("calendar", _OBSERVATION_USE, ("date", "is_trading_day"),
+                         start=observation_start, end=date.fromisoformat(actual))[1]
+        members |= adopt("daily_bars", _OBSERVATION_USE,
+                         ("code", "date", "close_raw", "product_id", "source_ref"),
+                         start=date.fromisoformat(actual), end=date.fromisoformat(actual), codes=observed,
+                         as_of=datetime.now(CN))[1]
+    if observed:
+        members |= adopt("security_status", _OBSERVATION_USE, ("code", "is_suspended"),
+                         start=trade_date, end=trade_date, codes=observed)[1]
+    return members
+
+
+def _daily_nature(store, source, trade_date: date, inputs=None) -> str:
+    """Prove the nature from the adopted root, sequence, tables, period, products and coordinates only."""
+    from hetu_data.daily_read import permitted_fields, validate_ref
+    from hetu_data.daily_store import scan_rows
+
+    try:
+        validate_ref(store, source)
+        owner = store.current_daily_permissions()
+        members = _adopted_daily_members(store, source, trade_date, inputs)
+        if not members:
+            return UNPROVED_NATURE
+        by_table = defaultdict(dict)
+        for table, day, sequence, ordinal in members:
+            by_table[table].setdefault(day, set()).add((sequence, ordinal))
+        marks, adopted = set(), 0
+        for table, wanted in by_table.items():
+            days = [day for day in wanted if day]
+            rows = (scan_rows(owner, source.sequence, table, start=min(days), end=max(days))
+                    if days and len(days) == len(wanted) else scan_rows(owner, source.sequence, table))
+            for row in rows:
+                if (row["sequence"], row["ordinal"]) not in wanted.get(row["day"], ()):
+                    continue
+                if not any(permitted_fields(owner, row, purpose, "read")
+                           for purpose in _DAILY_NATURE_SCOPES.get(table, ())):
+                    continue
+                adopted += 1
+                marks.add((row.get("authority") or {}).get("data_nature"))
+    except (AccessDenied, OSError, ValueError, KeyError, TypeError, SnapshotTamperedError):
+        return UNPROVED_NATURE
+    return _classify_nature(marks) if adopted else UNPROVED_NATURE
+
+
+def input_nature(store: DataStore, source: SnapshotRef | LibraryRef | DailyRef, trade_date: date, *,
+                 inputs=None) -> str:
+    """One determination shared by the page, the previous filter and the published label."""
+    if isinstance(source, DailyRef):
+        return _daily_nature(store, source, trade_date, inputs)
+    try:
+        documents = _sources(store, source, _SOURCE_TABLES)
+    except (AccessDenied, OSError, ValueError, KeyError, TypeError, SnapshotTamperedError):
+        return UNPROVED_NATURE
+    if not documents:
+        return UNPROVED_NATURE
+    return _classify_nature({src.get("data_nature") for document in documents for src in document["sources"]})
+
+
+def _saved_signal_nature(doc) -> str | None:
+    """A saved candidate is eligible only while its original fixed facts support disclosure."""
+    try:
+        store, fixed = _reference_store(doc["source"])
+        day = date.fromisoformat(doc["signal_date"])
+        inputs = read_low_volatility_inputs(store, fixed, signal_date=day)
+        if _signal_targets_readable(store, fixed, inputs, doc, doc["target"]["targets"]):
+            return input_nature(store, fixed, day, inputs=inputs)
+    except (AccessDenied, OSError, ValueError, KeyError, TypeError, SnapshotTamperedError):
+        pass
+    return None
 
 
 def _observation_products(store, source, day, table, *, purpose=_OBSERVATION_USE):
@@ -1030,31 +1401,62 @@ def _target_record(target):
     return fields
 
 
-def _previous(store, source, root, before, cutoff):
+def _fixed_input(source):
+    if isinstance(source, DailyRef):
+        return dict(kind="daily", id=f"{source.root_id}/{source.sequence}", root=str(source.root.resolve()),
+                    root_id=source.root_id, sequence=source.sequence)
+    if isinstance(source, LibraryRef):
+        return dict(kind="library", id=source.library_id, root=str(source.root.resolve()))
+    return dict(kind="snapshot", id=source.snapshot_id, root=str(source.root.resolve()))
+
+
+def _previous(store, source, root, before, cutoff, *, nature: str):
+    """Filter by nature first, then take one eligible original per signal day."""
     from hetu_quant.daily_research import daily_id
-    saved = {}
+    saved, skipped = {}, []
     original_releases = sorted(_public_result_docs(root), key=lambda d: (d["generated_at"], d["result_id"]))
     for doc in original_releases:
         day = doc["signal_date"]
-        if (doc["strategy_id"] == STRATEGY and day and day < before
+        if not (doc["strategy_id"] == STRATEGY and day and day < before
                 and doc["revision_of"] is None and doc["target"]["status"] == "ready"):
-            saved.setdefault(day, doc)
+            continue
+        if day in saved:
+            continue
+        found = _saved_signal_nature(doc)
+        if found != nature:
+            skipped.append(f"{day} {found or '原信号依据不可核验'}")
+            continue
+        saved[day] = doc
+    if nature not in {ORDINARY_NATURE, SAMPLE_NATURE}:
+        return None, "；".join(skipped) or "本次来源性质待证或相混，无同类合格上期"
     calendar = _signal_calendar(store, source, cutoff)
     ends = [d for d in _complete_month_ends(calendar) if d < before]
     rejected = []
     for day in sorted(set(saved) | set(ends[36:]), reverse=True):
         if doc := saved.get(day):
+            origin = doc["source"]
             return dict(signal_date=day, targets=doc["target"]["targets"], origin="saved", result_id=doc["result_id"],
-                        computed_at=doc["generated_at"], export_allowed=doc.get("export_allowed", False)), None
+                        computed_at=doc["generated_at"], export_allowed=doc.get("export_allowed", False),
+                        data_nature=nature,
+                        input=dict(kind=origin.get("kind"), id=origin.get("id"), root=origin.get("root"),
+                                   root_id=origin.get("root_id"), sequence=origin.get("sequence"))), None
         date_value = date.fromisoformat(day)
-        target = build_signal_targets(read_low_volatility_inputs(store, source, signal_date=date_value), date_value)
+        inputs = read_low_volatility_inputs(store, source, signal_date=date_value)
+        historical_nature = input_nature(store, source, date_value, inputs=inputs)
+        if historical_nature != nature:
+            rejected.append(f"{day} {historical_nature}")
+            continue
+        target = build_signal_targets(inputs, date_value)
         if target.status == "ready":
-            return dict(signal_date=day, targets=_json_records(target.targets), origin="recomputed", result_id=None,
-                        computed_at=datetime.now(CN).isoformat(),
+            targets = _json_records(target.targets)
+            return dict(signal_date=day, targets=targets, origin="recomputed", result_id=None,
+                        computed_at=datetime.now(CN).isoformat(), cutoff=inputs.cutoff.isoformat(),
+                        data_nature=historical_nature, _signal_basis=_signal_basis(inputs, targets),
                         source_id=(daily_id(source) if isinstance(source, DailyRef) else
-                                   getattr(source, "library_id", None) or source.snapshot_id)), None
+                                   getattr(source, "library_id", None) or source.snapshot_id),
+                        input=_fixed_input(source)), None
         rejected.append(f"{day} {target.gaps[0]['reason'] if target.gaps else target.status}")
-    return None, "；".join(rejected) or "历史日历或合格信号所需证据不足"
+    return None, "；".join(rejected + skipped) or "历史日历或合格信号所需证据不足"
 
 
 def _target_changes(current, previous, candidates):
@@ -1089,9 +1491,14 @@ def _target_changes(current, previous, candidates):
     return out
 
 
+def _require_confirmed_nature(expected: str, actual: str) -> None:
+    if actual == UNPROVED_NATURE or actual != expected:
+        raise ValueError(f"已确认来源性质 {expected}，生成时为 {actual}。请重新核对并点击")
+
+
 def generate_after_close(
     store: DataStore, source: SnapshotRef | LibraryRef | DailyRef, *, trade_date: date, output_root: Path,
-    revision_of: str | None = None,
+    revision_of: str | None = None, expected_nature: str | None = None,
 ) -> ResultRef:
     """Explicit workbench operation. Publish complete results with one rename."""
     output_root = Path(output_root)
@@ -1102,17 +1509,22 @@ def generate_after_close(
         original = _frozen_after_close(ResultRef(revision_of, output_root, "limited"))
         if original["trade_date"] != str(trade_date) or original["strategy_id"] != STRATEGY or original["revision_of"]:
             raise ValueError("修订必须引用同日、同策略的原发布")
+    if expected_nature is not None:
+        store = store.current_daily_permissions()
+    inputs = read_low_volatility_inputs(store, source, signal_date=trade_date)
+    nature = input_nature(store, source, trade_date, inputs=inputs)
+    if expected_nature is not None:
+        _require_confirmed_nature(expected_nature, nature)
     result_id = f"close-{trade_date:%Y%m%d}-{uuid4().hex[:12]}"
     final = _manifest_path(output_root, result_id).parent
     final.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".tmp-", dir=final.parent) as scratch:
         staging = Path(scratch)
-        inputs = read_low_volatility_inputs(store, source, signal_date=trade_date)
         signal = build_signal_targets(inputs, trade_date)
         observations = _read_observations(store, source, trade_date=trade_date, staging=staging)
         observations["coverage"]["pool_size"] = signal.pool_size
         target = _target_record(signal)
-        previous, previous_gap = _previous(store, source, output_root, str(trade_date), inputs.cutoff)
+        previous, previous_gap = _previous(store, source, output_root, str(trade_date), inputs.cutoff, nature=nature)
         status = ("limited" if signal.status in {"blocked", "calendar_unknown"} or target["gaps"]
                   or observations["observation_gaps"] or observations["rankings"]["status"] != "complete"
                   else "complete")
@@ -1123,10 +1535,7 @@ def generate_after_close(
             origin = dict(kind="library", id=source.library_id)
         else:
             origin = dict(kind="snapshot", id=source.snapshot_id)
-        documents = _sources(store, source, ("daily_bars", *_OBSERVATION_AUXILIARIES, "historical_securities",
-                                             "corporate_actions", "market_cap", "knowledge_evidence", "boards",
-                                             "memberships", "index_bars", "theme_library"))
-        data_marks = {src.get("data_nature") for document in documents for src in document["sources"]}
+        documents = _sources(store, source, _SOURCE_TABLES)
         export_allowed = not isinstance(source, DailyRef) and not any(
             doc["fee_class"] == "paid" or any(src.get("allow_export") is False for src in doc["sources"])
             for doc in documents
@@ -1135,21 +1544,27 @@ def generate_after_close(
             export_allowed &= previous["export_allowed"]
         if original is not None:
             export_allowed &= original.get("export_allowed", False)
+        # Only a ready target can classify anything; the other three states persist no changes at all.
+        changes = (_target_changes(target["targets"], previous, target["candidates"])
+                   if target["status"] == "ready" else [])
         value = dict(kind=_RESULT_KIND, result_id=result_id, status=status, strategy_id=STRATEGY,
                      trade_date=str(trade_date), signal_date=str(trade_date) if signal.status == "ready" else None,
                      cutoff=inputs.cutoff.isoformat(), generated_at=datetime.now(CN).isoformat(), rule=_RULE,
                      source=dict(origin, root=str(store.root.resolve()), assets=documents),
-                     data_nature="离线合成样例" if data_marks == {"离线合成样例"} else "已发布本地输入",
+                     data_nature=nature,
                      export_allowed=export_allowed, target=target, previous=previous, previous_gap=previous_gap,
-                     revision_of=revision_of,
-                     changes=_target_changes(target["targets"], previous, target["candidates"]),
+                     revision_of=revision_of, changes=changes,
                      close_evidence=_json_records(inputs.closes), identity_evidence=_json_records(inputs.identities),
                      **observations)
         if value["signal_date"]:
+            value["_signal_basis"] = _signal_basis(inputs, target["targets"])
             value.update(_frozen_evaluation_split(store, source, trade_date))
         if original is not None:
             value["revision_changes"] = _revision_changes(original, value)
         _publish_json(staging / "result.json", value)
+        if expected_nature is not None:
+            current_nature = input_nature(store.current_daily_permissions(), source, trade_date, inputs=inputs)
+            _require_confirmed_nature(expected_nature, current_nature)
         staging.rename(final)
     return ResultRef(result_id, output_root, status)
 
@@ -1207,7 +1622,7 @@ def _revision_changes(original, revised):
     old_targets = {row["code"]: row for row in original["target"]["targets"]}
     new_targets = {row["code"]: row for row in revised["target"]["targets"]}
     for code in sorted(old_targets.keys() | new_targets.keys()):
-        for field in ("rank", "signal_value", "target_weight"):
+        for field in _TARGET_REVISION_FIELDS:
             left = old_targets.get(code, {}).get(field)
             right = new_targets.get(code, {}).get(field)
             if left != right:
@@ -1219,6 +1634,8 @@ def after_close_origin(root: Path, publication_id: str, signal_date: date, strat
     value = read_after_close(ResultRef(publication_id, Path(root), "complete"))
     if not value["signal_date"] or str(signal_date) != value["signal_date"] or strategy_id != value["strategy_id"]:
         raise ValueError("发布版本、策略和信号日不匹配")
+    if reason := value["target"].get("restricted_reason"):
+        raise AccessDenied(reason)
     return value
 
 
@@ -1327,6 +1744,8 @@ def link_after_close_evidence(
 
 def list_after_close_evidence(output_root: Path, publication_id: str) -> list[dict]:
     original = read_after_close(ResultRef(publication_id, Path(output_root), "complete"))
+    if original["target"].get("restricted_reason"):
+        return []
     directory = Path(output_root) / "after-close-evidence" / publication_id
     records = []
     for path in sorted(directory.glob("*.json")):

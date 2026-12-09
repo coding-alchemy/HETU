@@ -1,12 +1,16 @@
 """查找策略与只读纳入外部研究证据。"""
 
+import json
 import tempfile
 from io import BytesIO
 from pathlib import Path
+from zipfile import BadZipFile
 
 import pandas as pd
 import streamlit as st
 
+from hetu_quant.backtest import read_representative_approval
+from hetu_quant.backtest_models import backtest_definition_from_dict
 from hetu_quant.backtest_reporting import (
     read_research_handoff,
     read_research_handoff_artifact,
@@ -50,21 +54,49 @@ def _render_pressure_comparisons(payload) -> None:
             st.caption(f"市场状态待证（{start} 至 {end}）：{gap['reason']}。")
 
 
+def _render_representative_scope(root: Path, strategy_id: str) -> None:
+    verified = []
+    unresolved = []
+    for path in sorted((root / "research" / "representative-runs").glob("*/scope.json")):
+        if not path.resolve().is_relative_to(root.resolve()):
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))["definition"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if not isinstance(payload, dict) or payload.get("strategy_id") != strategy_id:
+            continue
+        try:
+            approval = read_representative_approval(backtest_definition_from_dict(payload), root)
+        except (OSError, ValueError, KeyError, TypeError):
+            unresolved.append(path.parent.name)
+        else:
+            verified.append(approval["submission_id"])
+    if verified:
+        st.caption(f"已核对的独立运行授权 {'、'.join(verified)} · 运行准入在回测页单独核对")
+    elif not unresolved:
+        st.caption("当前目录暂无该策略的独立运行授权。")
+    if unresolved:
+        st.caption(f"独立运行授权待证 {'、'.join(unresolved)}")
+
+
 def render_strategy_page(root: Path, store) -> None:
     st.header("策略目录")
     rows = list_strategy_assets(root)
     filters = {}
-    for label, field in (("市场", "market"), ("假设", "hypothesis"), ("频率", "frequency"),
-                         ("研究状态", "research_status")):
-        if field == "market":
-            values = {value for row in rows for value in (row["markets"] or ())}
-        elif field == "research_status":
-            values = {row["statuses"][field] for row in rows}
-        else:
-            values = {row[field] for row in rows if row[field] is not None}
-        filters[field] = st.selectbox(label, [None, *sorted(values)],
-                                      format_func=lambda value: value or "全部", key=f"strategy_filter_{field}")
+    with st.expander("筛选策略"):
+        fields = (("市场", "market"), ("假设", "hypothesis"), ("频率", "frequency"), ("研究状态", "research_status"))
+        for column, (label, field) in zip(st.columns(4), fields, strict=True):
+            if field == "market":
+                values = {value for row in rows for value in (row["markets"] or ())}
+            elif field == "research_status":
+                values = {row["statuses"][field] for row in rows}
+            else:
+                values = {row[field] for row in rows if row[field] is not None}
+            filters[field] = column.selectbox(label, [None, *sorted(values)],
+                                          format_func=lambda value: value or "全部", key=f"strategy_filter_{field}")
     options = {row["strategy_id"]: row["name"] for row in list_strategy_assets(root, **filters)}
+    st.caption(f"符合筛选的策略 {len(options)} 项")
     if options:
         selected = st.selectbox("选择策略", options, key="strategy_asset",
                                 format_func=lambda key: options[key] or key)
@@ -76,18 +108,108 @@ def render_strategy_page(root: Path, store) -> None:
         ]
         release = st.selectbox("研究发布物", sorted(releases), index=None,
                                format_func=lambda path: path.name) if releases else None
-        payload = read_research_handoff(release) if release is not None else None
+        try:
+            payload = read_research_handoff(release) if release is not None else None
+        except (OSError, KeyError, ValueError, TypeError, BadZipFile) as error:
+            st.error(f"研究发布 {release.name} 无法读取。{error}。可重新选择。")
+            return
         header = {key: value for key, value in item.items() if key != "trials"}
+        summary = item["summary"]
         if payload is not None:
+            archive_summary = research_handoff_summary(release, payload, selected)
             header.update({key: item["statuses"][key] for key in ("evidence_import", "execution_adapter")})
-            header.update(research_handoff_summary(release, payload, selected))
-        st.json(header)
+            header.update(archive_summary)
+            header["summary"] = archive_summary
+            # 查看旧发布：进度与主结论仍分列，筛选依据保持当前目录。
+            header["statuses"] = {**item["statuses"], **archive_summary.get("progress", {})}
+            summary = archive_summary
+        main = summary["statuses"]
+        progress = summary.get("progress") or header["statuses"]
+        with st.container(border=True, key="platform_panel_strategy"):
+            st.subheader(item["name"] or selected)
+            st.caption(f"{selected} · {item.get('hypothesis') or '用途待证'} · {item.get('frequency') or '频率未知'}")
+            statuses = header["statuses"]
+            # 有试验证据时页首只展示主结论来源；无试验记录时沿用登记状态。
+            shown = main if main.get("trial_id") else statuses
+            st.caption(f"研究发布 {release.name}" if release is not None else "当前目录")
+            st.markdown(
+                f"**主结论** {shown.get('research_conclusion', '未知')} · "
+                f"经济状态 {shown.get('economic_status', '未知')} · "
+                f"主试验 {shown.get('trial_id', '未知')}"
+            )
+            execution = main.get("execution_status")
+            if not execution or execution == "unknown":
+                execution = "未完成" if main.get("status") == "missing" else (
+                    main.get("status") or "未知")
+            st.markdown(
+                f"**主试验执行状态** {execution} · 运行 {main.get('run_id') or '无'}"
+            )
+            if summary.get("progress_trial"):
+                st.markdown(
+                    f"**研究进度** 研究 {progress.get('research_status', '未知')} · "
+                    f"执行 {progress.get('execution_status', '未知')} · "
+                    f"对应试验 {summary['progress_trial']}"
+                )
+            if main.get("issue"):
+                st.markdown(f"**主结论依据** {main['issue']}")
+            if main.get("status") == "missing":
+                st.info("该发布的最终主试验未完成，经济未评价。")
+            for entry in summary.get("development_validation", ()):
+                blocked = (entry.get("status") == "blocked"
+                           or entry.get("research_status") == "blocked")
+                label = "开发与验证受阻" if blocked else "开发与验证"
+                text = (
+                    f"**{label}** {entry['trial_id']} · "
+                    f"研究 {entry.get('research_status', '未知')} · "
+                    f"经济 {entry.get('economic_status', '未知')}"
+                )
+                reason = entry.get("detail") or entry.get("issue")
+                if reason:
+                    text += f" · 原因 {reason}"
+                st.markdown(text)
+            for entry in summary.get("diagnostics", ()):
+                st.caption(
+                    f"诊断 {entry['trial_id']} · 运行 {entry.get('run_id') or '无'} · "
+                    f"状态 {entry.get('status') or '未知'} · 结论 {entry.get('research_conclusion', '未知')} · "
+                    f"经济 {entry.get('economic_status', '未知')}"
+                )
+            failure = summary.get("latest_failure")
+            if failure:
+                st.caption(
+                    f"最近失败 {failure['trial_id']} · 运行 {failure.get('run_id') or '无'} · "
+                    f"状态 {failure.get('status') or '未知'}"
+                    + (f" · {failure['detail']}" if failure.get("detail") else "")
+                )
+            st.caption(f"当前目录 · 证据登记 {item['statuses']['evidence_import']} · "
+                       f"执行适配 {item['statuses']['execution_adapter']}")
+            _render_representative_scope(root, selected)
+            if item.get("missing"):
+                st.caption(f"待证项 {'、'.join(item['missing'])}")
+            if item["statuses"]["execution_adapter"] == "registered":
+                if st.button("配置此策略", key="strategy_configure", type="primary"):
+                    # 一次性意图：回测页在创建控件前核对既有草稿，冲突时先确认。
+                    st.session_state.update(
+                        next_page="回测", bt_view="配置回测",
+                        strategy_to_backtest={
+                            "strategy_id": selected,
+                            "stage": "mechanism" if selected == "universe_vw" else "formal",
+                        },
+                    )
+                    st.rerun()
+            else:
+                st.info("证据可读，尚无执行适配。")
+        with st.expander("当前结论、资格与原始字段"):
+            st.json(header)
         st.subheader("全部试验及状态")
         trials = payload["trials"] if payload is not None else item["trials"]
-        st.write(trials or "暂无已登记试验")
+        if trials:
+            st.dataframe(trials, hide_index=True, key="strategy_trials")
+        else:
+            st.caption("暂无已登记试验。")
         if payload is not None:
             _render_pressure_comparisons(payload)
-            st.json(payload)
+            with st.expander("完整发布内容"):
+                st.json(payload)
             files = [name for name in payload["manifest"]["files"] if name.startswith(("attachments/", "runs/"))
                      and Path(name).suffix in (".json", ".md", ".py", ".ipynb", ".parquet")]
             name = st.selectbox("查看发布物中的附件或轨迹", files, index=None)
@@ -106,15 +228,8 @@ def render_strategy_page(root: Path, store) -> None:
                     st.code(attachments[filename].read_text(encoding="utf-8"), language=None)
                 except (OSError, ValueError) as error:
                     st.warning(f"附件无法读取：{error}")
-        if item["statuses"]["execution_adapter"] == "registered":
-            if st.button("配置此策略", key="strategy_configure"):
-                st.session_state["next_page"] = "回测"
-                st.session_state["bt_stage"] = "mechanism" if selected == "universe_vw" else "formal"
-                st.rerun()
-        else:
-            st.info("证据可读，尚无执行适配。")
     else:
-        st.info("没有符合筛选的策略。")
+        st.info("没有符合筛选的策略。请展开「筛选策略」调整条件。")
 
     with st.expander("只读导入策略证据"):
         manifest = st.file_uploader("策略证据清单", type="json", key="strategy_manifest")

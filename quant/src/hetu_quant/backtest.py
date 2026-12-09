@@ -530,14 +530,26 @@ def _account_attempt_path(root: Path, submission_id: str) -> Path:
     return root / "research" / "representative-runs" / submission_id / "attempt.jsonl"
 
 
-def _account_attempt_result(attempt: Path, *, reuse_benchmark: bool = False) -> str | None:
-    if not attempt.exists():
+def read_account_attempts(attempt: Path) -> list[dict] | None:
+    try:
+        contents = attempt.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return None
-    rows = [json.loads(line) for line in attempt.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [json.loads(line) for line in contents.splitlines() if line.strip()]
+
+
+def account_attempt_available(rows: list[dict] | None) -> bool:
+    return rows is None or bool(
+        rows and rows[-1].get("status") in ("failed", "cancelled") and rows[-1].get("actual_run_count") == 0
+    )
+
+
+def _account_attempt_result(attempt: Path, *, reuse_benchmark: bool = False) -> str | None:
+    rows = read_account_attempts(attempt)
+    if account_attempt_available(rows):
+        return None
     if rows:
         last = rows[-1]
-        if last.get("status") in ("failed", "cancelled") and last.get("actual_run_count") == 0:
-            return None
         if (reuse_benchmark and rows[0].get("role") == "benchmark" and last.get("status") == "complete"
                 and last.get("actual_run_count") == 1 and isinstance(last.get("run_id"), str)
                 and re.fullmatch(r"[A-Za-z0-9_-]+", last["run_id"])):

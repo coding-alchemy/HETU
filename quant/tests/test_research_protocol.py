@@ -242,7 +242,8 @@ def test_formal_job_without_study_selection_cannot_bypass_budget(tmp_path):
         run_formal_job(definition, DataStore(tmp_path))
 
 
-def _published_benchmark_case(tmp_path, monkeypatch):
+def _published_benchmark_case(tmp_path, monkeypatch, *, base_months=None, missing_bar_day=None):
+    import io
     import runpy
     from copy import deepcopy
 
@@ -253,8 +254,15 @@ def _published_benchmark_case(tmp_path, monkeypatch):
     from hetu_quant.backtest_models import backtest_definition_to_dict
 
     case = make_backtest_case("formal", variant="workflow")
+    if missing_bar_day is not None:
+        # 只去掉该日全部证券的日行情，保留日历与其余材料。
+        bars = pd.read_csv(io.StringIO(case["csvs"]["daily_bars"]), dtype=str)
+        case["csvs"]["daily_bars"] = bars.loc[bars["date"].ne(missing_bar_day)].to_csv(index=False)
     store, snapshot = build_prepared_case_store(tmp_path / "facts", case, monkeypatch)
     facts = backtest_definition_to_dict(case_definition(case, snapshot.snapshot_id))
+    if base_months is not None:
+        facts["parameters"]["lookback_months"] = base_months
+        facts["protocol"]["warmup_months"] = base_months
     payload = {"study_id": "synthetic-reuse", "definition": facts}
     scheduler = runpy.run_path(str(REPO_PROTOCOL.parent / "run_validation.py"))
     definition = scheduler["validation_definitions"](payload)[0]["definition"]
@@ -266,7 +274,9 @@ def _published_benchmark_case(tmp_path, monkeypatch):
         benchmark["protocol"]["time_split"]["validation"][1] = end
         run_dir = store.root / "backtests" / run_id
         bundle = run_dir / "bundle"
-        assert backtest.prepare_backtest(backtest_definition_from_dict(benchmark), store, bundle).can_run
+        assert backtest.prepare_backtest(
+            backtest_definition_from_dict(benchmark), store, bundle, record_qualification=False,
+        ).can_run
         if changed_rules:
             rule_path = bundle / "tables/trading_rules.parquet"
             rules = pd.read_parquet(rule_path)
@@ -533,3 +543,103 @@ def test_only_engine_started_failure_uses_trial_budget(tmp_path, monkeypatch):
     rows = [json.loads(line) for line in ledger.read_text().splitlines()]
     assert [row["status"] for row in rows] == ["failed"]
     assert rows[0]["trial_id"] == "dev_benchmark"
+
+def test_formal_preview_exposes_qualified_scope(tmp_path, monkeypatch):
+    """预查读回实际执行范围、已核实复用与预算；不写资格记录、不登记台账、不启动引擎。"""
+    from hetu_quant import backtest
+    from hetu_quant.backtest_models import backtest_definition_from_dict
+
+    store, payload, scheduler, publish_benchmark = _published_benchmark_case(
+        tmp_path / "scope", monkeypatch, base_months=42,
+    )
+    admission = store.root / "qualification/phase2/engine-admission/engine-admission.json"
+    admission.parent.mkdir(parents=True)
+    admission.write_text(json.dumps({"decision": "candidate_ready"}))
+    phase, selected = "development_validation", "dev_neighbor_30"
+    ledger = store.root / "research/synthetic-reuse/trials.jsonl"
+
+    def files():
+        return {path.relative_to(store.root): path.read_bytes()
+                for path in (store.root / "qualification").glob("qual-*.json")}
+
+    def scope(trial_id=selected):
+        return scheduler["preview_execution"](payload, store, phase=phase, trial_id=trial_id)
+
+    def pending(result):
+        return [(row["trial_id"], row["lookback_months"], row["warmup_months"])
+                for row in result["needed"]]
+
+    def prohibited(*args, **kwargs):
+        pytest.fail("preview must not build signals or start the engine")
+
+    monkeypatch.setattr("hetu_quant.strategies.build_signals", prohibited)
+    monkeypatch.setattr(backtest, "run_backtest", prohibited)
+    monkeypatch.setattr(backtest, "run_engine_subprocess", prohibited)
+
+    qualification_files_before = files()
+    report, without = scope()
+    assert pending(without) == [("dev_benchmark", 42, 42), ("dev_neighbor_30", 30, 30)]
+    assert (without["used"], without["maximum"], without["additional"]) == (0, 8, 2)
+    assert without["can_run"] and report.can_run and without["reused"] == {}
+    assert not ledger.exists(), "预查不得登记试验台账"
+    assert files() == qualification_files_before, "预查不得写资格记录"
+    assert scheduler["preview_validation"](payload, store, phase=phase, trial_id=selected).can_run
+
+    original_run_id = "original-benchmark"
+    record = publish_benchmark(original_run_id, "dev_benchmark")
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text(json.dumps(record) + "\n")
+
+    report, with_prior = scope()
+    assert (without["additional"], with_prior["additional"]) == (2, 1)
+    assert with_prior["reused"]["dev_benchmark"] == original_run_id
+    assert pending(with_prior) == [("dev_neighbor_30", 30, 30)]
+    assert (with_prior["used"], with_prior["maximum"]) == (1, 8)
+    assert with_prior["can_run"] and report.can_run
+    assert with_prior["unverified"] == []
+    assert files() == qualification_files_before
+
+    # 整份基准复用核实实际返回账户，而不是只信台账里的运行号。
+    report, whole = scope("dev_benchmark")
+    assert whole["needed"] == [] and whole["additional"] == 0
+    assert whole["reused"]["dev_benchmark"] == original_run_id
+    assert report.can_run and any(original_run_id in line for line in report.limitations)
+
+    # 另有更新但不可比的旧别名账户：仍取核实通过的关联原运行号。
+    newer = publish_benchmark("newer-incompatible", "legacy_benchmark", changed_rules=True)
+    with ledger.open("a") as handle:
+        handle.write(json.dumps(newer) + "\n")
+    report, after_alias = scope()
+    assert after_alias["reused"]["dev_benchmark"] == original_run_id
+    assert after_alias["additional"] == 1 and after_alias["can_run"]
+    assert files() == qualification_files_before
+
+    # 单侧缺证：30 月邻域自身合格，整次预查因 42 月基准缺该月证据受阻。
+    missing_store, missing_payload, missing_scheduler, _ = _published_benchmark_case(
+        tmp_path / "missing", monkeypatch, base_months=42, missing_bar_day="2021-02-28",
+    )
+    missing_admission = (
+        missing_store.root / "qualification/phase2/engine-admission/engine-admission.json")
+    missing_admission.parent.mkdir(parents=True)
+    missing_admission.write_text(json.dumps({"decision": "candidate_ready"}))
+    neighbor = next(row for row in missing_scheduler["validation_definitions"](missing_payload)
+                    if row["trial_id"] == "dev_neighbor_30")
+    neighbor_report = backtest.prepare_backtest(
+        backtest_definition_from_dict(neighbor["definition"]), missing_store,
+        tmp_path / "neighbor-only", record_qualification=False)
+    assert neighbor_report.can_run, neighbor_report.limitations
+    missing_files_before = {path.relative_to(missing_store.root): path.read_bytes()
+                            for path in (missing_store.root / "qualification").glob("qual-*.json")}
+    report, blocked = missing_scheduler["preview_execution"](
+        missing_payload, missing_store, phase=phase, trial_id=selected)
+    assert report is None and not blocked["can_run"]
+    assert "dev_benchmark" in blocked["blocker"]
+    assert pending(blocked) == [("dev_benchmark", 42, 42), ("dev_neighbor_30", 30, 30)]
+    assert blocked["additional"] == 2
+    assert blocked["unverified"] == ["dev_neighbor_30"]
+    with pytest.raises(ValueError, match="dev_benchmark"):
+        missing_scheduler["preview_validation"](
+            missing_payload, missing_store, phase=phase, trial_id=selected)
+    assert not (missing_store.root / "research/synthetic-reuse/trials.jsonl").exists()
+    assert {path.relative_to(missing_store.root): path.read_bytes()
+            for path in (missing_store.root / "qualification").glob("qual-*.json")} == missing_files_before

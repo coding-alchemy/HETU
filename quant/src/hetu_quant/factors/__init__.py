@@ -2,10 +2,9 @@
 
 from dataclasses import replace
 
-from hetu_data.models import DailyRef
-
 from .catalog import FactorDefinition, get_factor, list_factors
 from .core import FactorFacts, FactorRequest, FactorResult, MissingFact, TeachingSource, close_cutoff, resolve_request
+from .cross_section import component_requests
 from .sources import read_facts
 
 __all__ = [
@@ -27,6 +26,7 @@ def compute_factor(store, source, request):
     facts = FactorFacts({}, {"id": getattr(source, "case_id", getattr(source, "snapshot_id", ""))})
     try:
         request = resolve_request(definition, request)
+        component_requests(request)
         facts = read_facts(store, source, definition, request)
         if not request.subjects:
             raise MissingFact("subjects", "请选择适用对象")
@@ -34,6 +34,5 @@ def compute_factor(store, source, request):
     except MissingFact as error:
         result = facts.result(request, [], [error])
     result.version = definition.version
-    if isinstance(source, DailyRef):
-        result._source_ref = replace(source, root=source.root.expanduser().resolve())
+    result._source_ref = replace(source, root=source.root.expanduser().resolve()) if source.root is not None else source
     return result

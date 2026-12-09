@@ -3,6 +3,7 @@
 import hashlib
 import json
 import uuid
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
@@ -21,7 +22,7 @@ from hetu_data.archive import (
 from hetu_data.jobs import JobService, submit_update_plan
 from hetu_data.library import list_libraries, load_library, query_library
 from hetu_data.models import DailyRef, LibraryRef, SnapshotRef
-from hetu_data.store import DataStore
+from hetu_data.store import DataStore, SnapshotTamperedError
 
 
 def submit_data_plan(tasks, plan):
@@ -33,10 +34,15 @@ def submit_data_plan(tasks, plan):
     job = submit_update_plan(tasks, plan, current.submission_id if current else uuid.uuid4().hex)
     st.session_state[key] = job
     st.success(f"已提交任务：{job.job_id}")
+    # 提交方按实际接收任务的库给出找回位置；独立数据网页只保留本条成功提示。
+    return job
 
 
-def _library_choices(store):
-    return {row["library_id"]: row for row in list_libraries(store)}
+def browsable_libraries(store):
+    def warn(library_id, error):
+        st.warning(f"库发布 {library_id} 无法读取。{error}。可选择其他发布或档案快照。")
+
+    return {row["library_id"]: row for row in list_libraries(store, on_unreadable=warn)}
 
 
 def _library_label(libraries, key):
@@ -113,10 +119,11 @@ def _render_coverage(store, ref, targets):
             st.write("目标范围排除及依据", report["scope_exclusions"])
 
 
-def render_library(store: DataStore) -> None:
-    libraries = _library_choices(store)
+def render_library(store: DataStore, *, compact: bool = False, libraries=None) -> None:
     from hetu_data.daily_store import daily_state
 
+    if libraries is None:
+        libraries = browsable_libraries(store)
     has_daily = daily_state(store) is not None
     if not libraries and not has_daily:
         return
@@ -143,12 +150,13 @@ def render_library(store: DataStore) -> None:
         end_min = min(earliest_target, date(2016, 10, 13)) if earliest_target else None
         start = left.date_input("查询开始", date(2026, 1, 1), min_value=start_min, key="library_start")
         end = right.date_input("查询结束", date(2026, 10, 13), min_value=end_min, key="library_end")
-        columns = st.multiselect("字段", ARCHIVE_COLUMNS, default=list(ARCHIVE_COLUMNS), key="library_columns")
-        field, op, value = st.columns(3)
-        predicate_field = field.selectbox("数值筛选字段", ARCHIVE_COLUMNS[2:-2], index=None, key="library_field")
-        predicate_op = op.selectbox("条件", ("eq", "ge", "le", "is_null"), key="library_op")
-        predicate_value = value.number_input("数值", key="library_value")
-        submitted = st.form_submit_button("查询日线库", key="library_query")
+        with st.expander("展示字段与数值筛选") if compact else nullcontext():
+            columns = st.multiselect("字段", ARCHIVE_COLUMNS, default=list(ARCHIVE_COLUMNS), key="library_columns")
+            field, op, value = st.columns(3)
+            predicate_field = field.selectbox("数值筛选字段", ARCHIVE_COLUMNS[2:-2], index=None, key="library_field")
+            predicate_op = op.selectbox("条件", ("eq", "ge", "le", "is_null"), key="library_op")
+            predicate_value = value.number_input("数值", key="library_value")
+        submitted = st.form_submit_button("查询日线库", key="library_query", type="primary" if compact else "secondary")
     selection = st.session_state.get("library_submitted_selection")
     result = None
     reading = selected
@@ -297,7 +305,7 @@ def render_daily_inputs(store: DataStore) -> None:
             st.json(result.gaps, expanded=False)
 
 
-def render_archive(store: DataStore, ref: SnapshotRef) -> None:
+def render_archive(store: DataStore, ref: SnapshotRef, *, compact: bool = False) -> None:
     st.subheader("本地日线档案")
     mode = store.load_manifest(ref).get("mode", "free")
     st.caption(f"快照：{ref.snapshot_id} · 来源模式：{mode} · 仅查询本地已发布数据")
@@ -307,11 +315,14 @@ def render_archive(store: DataStore, ref: SnapshotRef) -> None:
         left, right = st.columns(2)
         start = left.date_input("查询开始", value=date(2026, 1, 1), key="archive_start")
         end = right.date_input("查询结束", value=date(2026, 10, 13), key="archive_end")
-        columns = st.multiselect("显示字段", ARCHIVE_COLUMNS, default=list(ARCHIVE_COLUMNS), key="archive_columns")
-        predicates_text = st.text_area(
-            "数值筛选（JSON 条件列表；field/op/value，支持 eq/ge/le/is_null）", value="[]", key="archive_predicates"
+        with st.expander("展示字段与数值筛选") if compact else nullcontext():
+            columns = st.multiselect("显示字段", ARCHIVE_COLUMNS, default=list(ARCHIVE_COLUMNS), key="archive_columns")
+            predicates_text = st.text_area(
+                "数值筛选（JSON 条件列表；field/op/value，支持 eq/ge/le/is_null）", value="[]", key="archive_predicates"
+            )
+        submitted = st.form_submit_button(
+            "查询本地数据", key="archive_query", type="primary" if compact else "secondary",
         )
-        submitted = st.form_submit_button("查询本地数据", key="archive_query")
     key = f"archive_selection:{ref.snapshot_id}"
     if submitted:
         codes = tuple(dict.fromkeys(s.strip() for s in text.split(",") if s.strip()))
@@ -399,7 +410,7 @@ def render_archive(store: DataStore, ref: SnapshotRef) -> None:
             st.bar_chart(chart[["amount_cny"]], y_label="成交额（元）")
 
 
-def render_maintenance(store, submit):
+def render_maintenance(store, submit, *, libraries=None):
     """只读计划预览和持久提交；此页面不执行provider。"""
     from hetu_data.models import data_request_from_dict
     from hetu_data.updates import maintenance_plan, validate_update_plan
@@ -418,7 +429,8 @@ def render_maintenance(store, submit):
             "(https://github.com/coding-alchemy/HETU/blob/main/docs/quant-research-platform-usage.md)"
         )
     target = st.date_input("维护目标日", value=date.today(), key="maintenance_target")
-    libraries = _library_choices(store)
+    if libraries is None:
+        libraries = browsable_libraries(store)
     library_id = (
         st.selectbox("维护接续版本", libraries, index=None, key="maintenance_library",
                      format_func=lambda key: _library_label(libraries, key))
@@ -504,8 +516,9 @@ def render_maintenance(store, submit):
                 plan["library_ref"] = contracts["library_ref"]
             st.session_state["maintenance_plan"] = plan
             st.session_state["maintenance_inputs"] = inputs
-        except (OSError, ValueError, KeyError) as error:
-            st.error(f"维护预览受限：{error}；未请求外部数据。")
+        except (OSError, ValueError, KeyError, TypeError, SnapshotTamperedError) as error:
+            source = f"（库发布 {library_id}）" if library_id else ""
+            st.error(f"维护预览受限{source}：{error}；未请求外部数据。")
     plan = st.session_state.get("maintenance_plan")
     if plan is None:
         st.caption("配置产品合同、独立历史目标、日历适用市场和获批额度后可预览；当前未自动采集。")
@@ -669,3 +682,199 @@ def render_acquisition(store, submit):
         ),
     ):
         submit(plan)
+
+
+def render_input_browser(store, *, scopes_for, lookup_for=None, describe_amounts=None, registration_scope=None):
+    """Browse a fixed publication under the caller's per-product scopes."""
+    from hetu_data.browse import BrowseSelection, _axes, browse_page
+    from hetu_data.store import TABLE_SCHEMAS
+
+    state = st.session_state
+    st.subheader("浏览因子输入")
+    choices = {
+        **{f"快照 · {path.parent.name}": SnapshotRef(path.parent.name, store.root)
+           for path in sorted((store.root / "snapshots").glob("*/manifest.json"))
+           if not path.parent.name.startswith(".")},
+        **{f"库 · {library_id}": LibraryRef(library_id, store.root) for library_id in browsable_libraries(store)},
+    }
+    if not choices:
+        st.caption("暂无已发布的本地数据。")
+        return None
+    label = st.selectbox("输入发布", choices, index=None, key="factor_browser_source")
+    if label is None:
+        st.caption("请选择要浏览的固定发布。")
+        return None
+    source = choices[label]
+    try:
+        manifest = store.load_manifest(source) if isinstance(source, SnapshotRef) else load_library(store, source)
+        tables = tuple(dict.fromkeys(entry["table"] for entry in manifest["table_files"]
+                                     if entry["table"] in TABLE_SCHEMAS))
+    except (OSError, ValueError, KeyError, TypeError, SnapshotTamperedError) as error:
+        st.error(f"{label} 无法读取。{error}。可重新选择发布或档案快照。")
+        return None
+    published = manifest.get("created_at") or manifest.get("published_at") or "未知"
+    st.caption(f"发布时间 {published} · 用途 factor_calculation")
+    if not tables:
+        st.caption("此发布未登记可浏览的输入表。")
+        return None
+    table = st.selectbox("输入表", tables, key="factor_browser_table")
+    available = ARCHIVE_COLUMNS if table == "daily_bars" else TABLE_SCHEMAS[table]["columns"]
+    if table == "daily_bars":
+        st.caption("原价 · 金额口径按成交额原件逐行核对")
+    if lookup_for is not None:
+        with st.expander("查找本地对象"):
+            term = st.text_input("证券名称或代码", key="factor_browser_search")
+            dates = state.get("factor_browser_dates", ())
+            point = dates[-1] if dates else date.today()
+            coordinate = (source, point, term)
+            if st.button("查找获准对象", key="factor_browser_find"):
+                state["factor_browser_matches"] = coordinate
+            if state.get("factor_browser_matches") == coordinate:
+                try:
+                    matches = lookup_for(source, point, term)
+                except (ValueError, OSError, PermissionError):
+                    matches = []
+                    st.warning("当前无法读取所选发布的对象登记。")
+                if matches:
+                    candidate = st.selectbox(
+                        "选择匹配对象", matches, key="factor_browser_match",
+                        format_func=lambda row: f"{row[1]} · {row[0]} · {row[2]}"
+                    )
+
+                    def apply_candidate():
+                        try:
+                            current = lookup_for(source, point, term)
+                        except (ValueError, OSError, PermissionError):
+                            return
+                        if candidate in current:
+                            state["factor_browser_codes"] = candidate[0]
+
+                    st.button("填入查询", key="factor_browser_apply_candidate", on_click=apply_candidate)
+                else:
+                    st.caption("未找到获准的名称或代码。")
+
+    def show_page(number):
+        state["factor_browser_page"] = number
+        state.pop("factor_browser_row", None)
+
+    with st.form("factor_browser_query"):
+        products = sorted({entry["product_id"] for entry in manifest["table_files"] if entry["table"] == table})
+        product_col, code_col, market_col = st.columns((2, 2, 1))
+        product = product_col.selectbox("产品", ["全部", *products], key="factor_browser_product")
+        codes = code_col.text_input("对象代码（空格分隔）", key="factor_browser_codes")
+        market = market_col.selectbox("市场", ["全部", "SH", "SZ", "BJ"], key="factor_browser_market")
+        window = st.date_input("查询日期区间", value=(date.today(), date.today()), key="factor_browser_dates")
+        with st.expander("字段、日期口径与排序"):
+            axis = st.selectbox("日期口径", _axes(table) or ("静态",), key=f"factor_browser_axis_{table}")
+            fields = st.multiselect("显示字段", available, default=available, key=f"factor_browser_fields_{table}")
+            order = st.selectbox("排序字段", available, key=f"factor_browser_order_{table}")
+            desc = st.checkbox("降序", key="factor_browser_descending")
+        submitted = st.form_submit_button("查询所选发布", key="factor_browser_query_submit", type="primary")
+    if submitted:
+        if len(window) != 2:
+            st.warning("请补齐查询起止日期。")
+        else:
+            state["factor_browser_selection"] = BrowseSelection(
+                source, "factor_calculation", table, tuple(fields), tuple(dict.fromkeys(codes.split())),
+                window[0], window[1], "" if market == "全部" else market, axis if axis != "静态" else "",
+                order, desc, "" if product == "全部" else product,
+            )
+            show_page(1)
+    selection = state.get("factor_browser_selection")
+    if selection is None:
+        return None
+    page = int(state.get("factor_browser_page", 1))
+    size = 25
+    try:
+        result = browse_page(
+            store, selection, scopes=tuple(scopes_for(selection)), page=page, page_size=size,
+            describe_amounts=describe_amounts,
+            registration_scope=registration_scope,
+            range_cache=state.setdefault("factor_browser_range_cache", {}),
+        )
+    except (ValueError, OSError, PermissionError):
+        st.warning("无法读取所选范围。请核对发布、对象、查询区间或使用许可。")
+        return None
+    publication = (f"快照 {selection.source.snapshot_id}" if isinstance(selection.source, SnapshotRef)
+                   else f"库 {selection.source.library_id}")
+    subject = "、".join(selection.subjects) or "所选范围内的全部对象"
+    product = selection.product_id or "全部获准产品"
+    st.caption(f"已提交 {publication} · {product} · {selection.purpose} · {subject} · "
+               f"表 {selection.table} · 日期口径 {selection.axis or '静态'} · "
+               f"本次查询 {selection.start} 至 {selection.end} · 第 {page} 页 · {result.total} 条获准记录")
+    coverage = result.coverage
+    unavailable_date = "受限（日期字段未获准）" if coverage.get("date_field_restricted") else "未知"
+    if "product_range" in coverage:
+        first, last = coverage["product_range"]
+        span = f"{first} 至 {last}" if first and last else unavailable_date
+        st.caption(f"{selection.product_id} · 产品获准数据范围 {span}")
+    if coverage["denominator"] is None:
+        st.caption(f"实有 {coverage['actual']}，应有数量未知 · {coverage['reason']}")
+    else:
+        st.caption(f"实有 {coverage['actual']}，应有 {coverage['denominator']}")
+    observation_bars = selection.table in ("daily_bars", "index_bars")
+    if observation_bars:
+        latest = coverage["latest"]
+        unavailable_subject_date = (
+            "受限（证券代码字段未获准）" if coverage.get("code_field_restricted") else unavailable_date
+        )
+        for code in selection.subjects:
+            if not selection.market or code.rsplit(".", 1)[-1] == selection.market:
+                st.caption(f"{code} · 最近有据日期 {latest.get(code, unavailable_subject_date)}")
+    if result.rows.empty:
+        st.info("此已提交范围暂无可读行。")
+    else:
+        amount_details = ("成交额币种", "成交额单位", "成交额依据")
+        visible = result.rows.loc[:, [*selection.columns, *(key for key in amount_details if key in result.rows)]]
+        st.dataframe(visible, hide_index=True, key="factor_browser_results")
+        if "date" in result.rows:
+            dates = result.rows["date"].dropna()
+            if not dates.empty:
+                st.caption(f"本页实际日期 {dates.min()} 至 {dates.max()}")
+            elif coverage.get("date_field_restricted"):
+                st.caption(f"本页实际日期 {unavailable_date}")
+        if "product_id" in result.rows:
+            last_success = store._last_success()
+            for pid in sorted(result.rows["product_id"].dropna().unique()):
+                st.caption(f"{pid} · 最近成功维护 {last_success.get(pid) or '未知'}")
+    for gap in result.gaps:
+        if gap.get("fields"):
+            owner = gap.get("product") or gap.get("code") or "日线"
+            reason = "行情字段缺失" if gap["reason"] == "fields_missing" else gap["reason"]
+            limitation = " · 日期字段受限" if gap.get("date_restricted") else ""
+            st.caption(f"{owner} · {reason} · {', '.join(gap['fields'])}{limitation}")
+    if result.gaps:
+        st.json(result.gaps, expanded=False)
+    first, second = st.columns(2)
+    first.button("上一页", key="factor_browser_previous", disabled=page <= 1,
+                 on_click=show_page, args=(page - 1,))
+    second.button("下一页", key="factor_browser_next", disabled=page * size >= result.total,
+                  on_click=show_page, args=(page + 1,))
+    if result.rows.empty:
+        return None
+    records = result.rows.to_dict("records")
+    identifying = tuple(dict.fromkeys(("code", selection.axis or "date", "record_key", "product_id")))
+    index = st.selectbox(
+        "选择要带入的行", range(len(records)),
+        format_func=lambda i: " · ".join(str(records[i].get(key) or "未知") for key in identifying),
+        key="factor_browser_row",
+    )
+    row = records[index]
+    code = row.get("code")
+    if not code or pd.isna(code):
+        st.caption("该行缺少可验证的对象坐标，无法带入试算。")
+        return None
+    if observation_bars and pd.isna(row["date"]):
+        st.caption("该行日期字段未获准，无法带入试算。")
+        return None
+    if st.button("带入试算", key="factor_browser_to_trial"):
+        context = dict(table=selection.table, axis=selection.axis, coordinate=row.get(selection.axis),
+                       record_key=row.get("record_key"), start=selection.start, end=selection.end)
+        if observation_bars:
+            context.update({field: row[field] for field in ("source_root", "snapshot_id", "product_id")})
+            if isinstance(origin := row.get("source_ref_origin"), dict):
+                context["source_ref_origin"] = origin
+        return dict(source=selection.source, subjects=(code,),
+                    trade_date=date.fromisoformat(str(row["date"])) if observation_bars else None,
+                    context=context)
+    return None

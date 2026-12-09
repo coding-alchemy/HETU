@@ -61,20 +61,25 @@ def load_library(store, ref):
     return document
 
 
-def list_libraries(store):
+def list_libraries(store, *, on_unreadable=None):
     output = []
     for path in sorted((store.root / "libraries").glob("*/manifest.json")):
         if path.parent.name.startswith("."):
             continue
-        ref = LibraryRef(path.parent.name, store.root)
-        summary = _manifest_path(store, ref).with_name("summary.json")
-        if summary.is_file() and not summary.is_symlink():
-            document = json.loads(summary.read_text(encoding="utf-8"))
-            if document["library_id"] != ref.library_id:
-                raise SnapshotTamperedError("library summary does not match its reference")
-        else:
-            document = load_library(store, ref)
-        output.append({key: document[key] for key in _SUMMARY})
+        try:
+            ref = LibraryRef(path.parent.name, store.root)
+            summary = _manifest_path(store, ref).with_name("summary.json")
+            if summary.is_file() and not summary.is_symlink():
+                document = json.loads(summary.read_text(encoding="utf-8"))
+                if document["library_id"] != ref.library_id:
+                    raise SnapshotTamperedError("library summary does not match its reference")
+            else:
+                document = load_library(store, ref)
+            output.append({key: document[key] for key in _SUMMARY})
+        except (OSError, KeyError, TypeError, ValueError, SnapshotTamperedError) as error:
+            if on_unreadable is None:
+                raise
+            on_unreadable(path.parent.name, error)
     return output
 
 

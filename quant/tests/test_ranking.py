@@ -15,9 +15,15 @@ import pandas as pd
 import pytest
 
 from fixtures import SYNTHETIC_THEME_AUDIT, annotate_actions_coverage, make_case
-from hetu_quant.data import DataStore
+from hetu_quant.data import AccessDenied, DataStore
+from hetu_quant.experiments import ExperimentStore
 from hetu_quant.models import RankingDefinition, ResultRef
-from hetu_quant.ranking import run_ranking
+from hetu_quant.ranking import (
+    check_ranking_benchmark,
+    freeze_ranking_protocol,
+    prepare_ranking_inputs,
+    run_ranking,
+)
 
 CN = ZoneInfo("Asia/Shanghai")
 AS_OF = datetime(2024, 7, 1, 9, 0, tzinfo=CN)
@@ -723,3 +729,263 @@ def test_zero_seat_result_keeps_fixed_schema_and_exports(tmp_path):
             result.root / "results" / result.result_id / f"{name}.parquet"
         )
         assert list(again.columns) == list(TABLE_SCHEMAS[name])
+
+
+def test_ranking_preserves_confirmed_protocol(tmp_path: Path, monkeypatch) -> None:
+    """06A 反例：顶层基准冲突拒绝且零新增；已冻结协议保存时不得再合并默认值。"""
+    import hetu_quant.ranking as ranking_module
+
+    _, ref = _build_store(tmp_path / "store", "ranking_universe", "base")
+    experiments = ExperimentStore(tmp_path / "exp")
+    confirmed = freeze_ranking_protocol(_definition(ref))
+    confirmed_protocol = json.loads(
+        json.dumps(dict(confirmed.frozen_protocol), ensure_ascii=False)
+    )
+
+    def conflicting_definition() -> RankingDefinition:
+        return RankingDefinition(
+            as_of=confirmed.as_of,
+            cutoff=confirmed.cutoff,
+            snapshot_id=confirmed.snapshot_id,
+            benchmark_id="csi500_price",
+            parameters=dict(confirmed.parameters),
+            frozen_protocol=confirmed_protocol,
+        )
+
+    with pytest.raises(ValueError) as excinfo:
+        check_ranking_benchmark(conflicting_definition())
+    conflict = str(excinfo.value)
+    assert "csi500_price" in conflict and "csi300_price" in conflict
+
+    before = len(experiments.list_definitions("ranking"))
+    with pytest.raises(ValueError):
+        experiments.save_definition("ranking", conflicting_definition())
+    rejected_definition_delta = len(experiments.list_definitions("ranking")) - before
+    assert rejected_definition_delta == 0
+
+    patched = json.loads(json.dumps(ranking_module._default_parameters()))
+    patched["ranking"]["dimension_weights"] = {
+        "trend": 0.40,
+        "drawdown": 0.20,
+        "volume": 0.20,
+        "risk": 0.20,
+    }
+    monkeypatch.setattr(ranking_module, "_default_parameters", lambda: patched)
+
+    restored = RankingDefinition(
+        as_of=confirmed.as_of,
+        cutoff=confirmed.cutoff,
+        snapshot_id=confirmed.snapshot_id,
+        benchmark_id="csi300_price",
+        parameters=dict(confirmed.parameters),
+        frozen_protocol=confirmed_protocol,
+    )
+    stored = experiments.read_definition(
+        experiments.save_definition("ranking", restored)
+    )
+    assert stored.frozen_protocol == confirmed_protocol
+    assert (
+        stored.benchmark_id
+        == stored.frozen_protocol["benchmark"]["benchmark_id"]
+        == "csi300_price"
+    )
+    assert (
+        stored.frozen_protocol["benchmark"]["code"],
+        stored.frozen_protocol["benchmark"]["return_basis"],
+    ) == ("000300.SH", "price")
+    assert stored.frozen_protocol["ranking"]["dimension_weights"]["risk"] == 0.25
+
+    first_frozen = experiments.read_definition(
+        experiments.save_definition("ranking", _definition(ref))
+    )
+    assert first_frozen.frozen_protocol is not None
+    assert first_frozen.frozen_protocol["benchmark"]["benchmark_id"] == "csi300_price"
+    assert first_frozen.frozen_protocol["ranking"]["dimension_weights"]["risk"] == 0.20
+
+
+def _mutated_store(tmp_path: Path, name: str, mutate) -> tuple[DataStore, object]:
+    data = make_case("ranking_universe", "base")
+    mutate(data)
+    store, ref = _import_case(tmp_path / name, data)
+    annotate_actions_coverage(store, ref, WINDOW_START, WINDOW_END)
+    return store, ref
+
+
+def test_ranking_admission_matches_frozen_input(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """06B：预查、提交与执行共用准入；休市与日历待证分列，请求日不平移。"""
+    executed: list[str] = []
+
+    def forbidden_run(*args, **kwargs):
+        executed.append("ranking")
+        raise AssertionError("06B admission test must not calculate rankings")
+
+    monkeypatch.setattr("hetu_quant.ranking.run_ranking", forbidden_run)
+    monkeypatch.setattr("hetu_quant.ranking._score_table", forbidden_run)
+    monkeypatch.setattr("hetu_quant.ranking._finalize_table", forbidden_run)
+    base = make_case("ranking_universe", "base")
+    original_store, original_ref = _build_store(
+        tmp_path / "original", "ranking_universe", "base"
+    )
+
+    closed_data = make_case("ranking_universe", "base")
+    closed_data["files"]["calendar.csv"] = (
+        closed_data["files"]["calendar.csv"].rstrip("\n") + "\n2024-06-29,False"
+    )
+    closed_store, closed_ref = _import_case(tmp_path / "closed", closed_data)
+    annotate_actions_coverage(closed_store, closed_ref, WINDOW_START, WINDOW_END)
+
+    for name, content in closed_data["files"].items():
+        if name != "calendar.csv":
+            assert content == base["files"][name], f"{name} 除日历外事实必须相同"
+    original_calendar = original_store.read_table(original_ref, "calendar")
+    assert "2024-06-29" not in set(original_calendar["date"].astype(str))
+    closed_calendar = closed_store.read_table(closed_ref, "calendar")
+    closed_row = closed_calendar[closed_calendar["date"].astype(str) == "2024-06-29"]
+    assert len(closed_row) == 1 and str(closed_row.iloc[0]["is_trading_day"]) == "False"
+
+    saturday = date(2024, 6, 29)
+    closed_definition = _definition(closed_ref, cutoff=saturday)
+    with pytest.raises(ValueError) as closed_error:
+        prepare_ranking_inputs(closed_definition, closed_ref)
+    closed_text = str(closed_error.value)
+    assert "共同截止 2024-06-29 非已收盘交易日" in closed_text
+    assert closed_definition.cutoff == saturday, "明确休市不得平移请求日"
+
+    missing_definition = _definition(original_ref, cutoff=saturday)
+    with pytest.raises(ValueError) as missing_error:
+        prepare_ranking_inputs(missing_definition, original_ref)
+    missing_text = str(missing_error.value)
+    assert "2024-06-29" in missing_text and "待证" in missing_text
+    assert "非已收盘交易日" not in missing_text, "不能仅凭周几或不在开市日集合断言休市"
+    assert missing_definition.cutoff == saturday, "日历待证不得平移请求日"
+    assert not (closed_store.root / "qualification").exists()
+
+    unknown_data = make_case("ranking_universe", "base")
+    unknown_data["files"]["calendar.csv"] = (
+        unknown_data["files"]["calendar.csv"].rstrip("\n") + "\n2024-06-29,"
+    )
+    unknown_store, unknown_ref = _import_case(tmp_path / "unknown", unknown_data)
+    annotate_actions_coverage(unknown_store, unknown_ref, WINDOW_START, WINDOW_END)
+    unknown_row = unknown_store.read_table(unknown_ref, "calendar")
+    unknown_row = unknown_row[unknown_row["date"].astype(str) == "2024-06-29"]
+    unknown_flag = str(unknown_row.iloc[0]["is_trading_day"])
+    assert len(unknown_row) == 1 and unknown_flag not in (
+        "True", "1", "true", "False", "0", "false",
+    )
+    unknown_definition = _definition(unknown_ref, cutoff=saturday)
+    with pytest.raises(ValueError) as unknown_error:
+        prepare_ranking_inputs(unknown_definition, unknown_ref)
+    unknown_text = str(unknown_error.value)
+    assert "2024-06-29" in unknown_text and "待证" in unknown_text
+    assert "非已收盘交易日" not in unknown_text, "空/不可识别取值不得当作明确休市"
+    assert unknown_definition.cutoff == saturday, "未知日历不得平移请求日"
+    assert not (unknown_store.root / "qualification").exists()
+
+    friday = _definition(original_ref)
+    paid = RankingDefinition(
+        as_of=friday.as_of,
+        cutoff=friday.cutoff,
+        snapshot_id=friday.snapshot_id,
+        benchmark_id="csi300_price",
+        parameters=dict(friday.parameters),
+        mode="paid",
+    )
+    with pytest.raises(AccessDenied):
+        prepare_ranking_inputs(paid, original_ref)
+    mismatch = RankingDefinition(
+        as_of=friday.as_of,
+        cutoff=friday.cutoff,
+        snapshot_id="other-snapshot",
+        benchmark_id="csi300_price",
+        parameters=dict(friday.parameters),
+    )
+    with pytest.raises(ValueError) as source_error:
+        prepare_ranking_inputs(mismatch, original_ref)
+    assert "snapshot mismatch" in str(source_error.value)
+
+    prepared = prepare_ranking_inputs(friday, original_ref, record=False)
+    assert prepared["cutoff_str"] == "2024-06-28"
+    assert prepared["anchor_6m"] == "2023-12-28"
+    assert (prepared["request"].start, prepared["request"].end) == (
+        date(2023, 12, 28),
+        date(2024, 6, 28),
+    )
+    assert prepared["report"].can_run is True
+    assert len(prepared["report"].eligible_ids) == 74
+    assert len(prepared["report"].excluded) == 2
+    assert len(prepared["stock_codes"]) == 76
+    assert not (original_store.root / "qualification").exists(), "预查零写入"
+
+    assert prepared["trading_days"][-1] == "2024-06-28"
+    assert prepared["window_days"][0] == "2023-12-28"
+    assert prepared["report"].eligible_ids, "28 日其他条件齐备时准入通过"
+
+    experiments = ExperimentStore(tmp_path / "exp")
+    saved = experiments.read_definition(
+        experiments.save_definition("ranking", friday)
+    )
+    again = prepare_ranking_inputs(saved, original_ref, record=False)
+    assert again["report"].can_run is True
+    assert again["parameters"] == prepared["parameters"]
+    assert again["cutoff_str"] == prepared["cutoff_str"]
+
+    historical = RankingDefinition(
+        as_of=friday.as_of,
+        cutoff=friday.cutoff,
+        snapshot_id=friday.snapshot_id,
+        benchmark_id="csi300_price",
+        parameters={"purpose": "ranking_historical"},
+    )
+    historical_prepared = prepare_ranking_inputs(
+        historical, original_ref, record=False
+    )
+    assert historical_prepared["report"].can_run is False, "用途资格须与执行一致"
+
+    def drop_early_calendar(data: dict) -> None:
+        lines = data["files"]["calendar.csv"].splitlines()
+        data["files"]["calendar.csv"] = "\n".join(
+            [lines[0]]
+            + [line for line in lines[1:] if line.split(",")[0] >= "2024-03-01"]
+        )
+
+    _, short_ref = _mutated_store(tmp_path, "short", drop_early_calendar)
+    with pytest.raises(ValueError) as anchor_error:
+        prepare_ranking_inputs(_definition(short_ref), short_ref)
+    assert "半年锚点" in str(anchor_error.value)
+
+    def drop_benchmark(data: dict) -> None:
+        lines = data["files"]["index_bars.csv"].splitlines()
+        data["files"]["index_bars.csv"] = "\n".join(
+            [lines[0]]
+            + [line for line in lines[1:] if not line.startswith("000300.SH,")]
+        )
+
+    _, bench_ref = _mutated_store(tmp_path, "no-benchmark", drop_benchmark)
+    with pytest.raises(ValueError) as bench_error:
+        prepare_ranking_inputs(_definition(bench_ref), bench_ref)
+    assert "benchmark 000300.SH missing" in str(bench_error.value)
+
+    def switch_basis(data: dict) -> None:
+        lines = data["files"]["index_bars.csv"].splitlines()
+        data["files"]["index_bars.csv"] = "\n".join(
+            [lines[0]]
+            + [line.rsplit(",", 1)[0] + ",total_return" for line in lines[1:]]
+        )
+
+    _, basis_ref = _mutated_store(tmp_path, "basis", switch_basis)
+    with pytest.raises(ValueError) as basis_error:
+        prepare_ranking_inputs(_definition(basis_ref), basis_ref)
+    assert "return_basis" in str(basis_error.value)
+
+    _, partial_ref = _build_store(
+        tmp_path / "partial", "ranking_universe", "missing_last_day"
+    )
+    partial = prepare_ranking_inputs(_definition(partial_ref), partial_ref, record=False)
+    assert partial["report"].can_run is True
+    assert partial["report"].excluded, "个别成员受限仍按原规则保留可运行路径"
+    assert partial["trading_days"][-1] == "2024-06-28"
+    assert executed == [], "准入测试不得调用 run_ranking/评分/发布"
+    assert not (tmp_path / "out").exists()
+    assert not (tmp_path / "partial-out").exists()

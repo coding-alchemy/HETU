@@ -1,6 +1,7 @@
 """Research reads pinned to the same daily root, sequence, purpose and information cutoff."""
 
 import os
+import sqlite3
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -48,13 +49,22 @@ def registered_daily_ref(store, identifier):
     raise ValueError("frozen daily reference is absent from the configured research inputs")
 
 
-def local_research_inputs(store):
+def local_research_inputs(store, *, selected=None):
     from hetu_data.daily_read import pin_daily
     from hetu_data.daily_store import daily_state
 
     snapshots = [identifier for identifier, _ in store._published_manifests()]
     daily = [daily_id(pin_daily(owner)) for owner in _daily_owners(store) if daily_state(owner)]
-    return [*dict.fromkeys(daily), *snapshots]
+    choices = [*dict.fromkeys(daily), *snapshots]
+    if selected and selected.startswith("daily-") and selected not in choices:
+        # Latest is available for new drafts. An existing selection can still name an older committed version.
+        try:
+            fixed = registered_daily_ref(store, selected)
+        except (OSError, ValueError, sqlite3.Error):
+            fixed = None
+        if fixed is not None:
+            choices.append(selected)
+    return choices
 
 
 def research_table(store, ref, table, purpose, cutoff, *, start=date(1900, 1, 1), end=None, mode=None, codes=(),

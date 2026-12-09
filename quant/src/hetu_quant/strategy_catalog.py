@@ -17,6 +17,8 @@ _FIELDS = (
 )
 _ATTACHMENTS = ("rules_ref", "adaptation_refs", "code_refs", "notebook_refs", "data_refs", "evidence_refs")
 _STATUSES = ("execution_status", "research_status", "research_conclusion", "economic_status")
+_CONFLICT_ISSUE = "归属冲突"
+_MISSING_EVALUATION_ISSUE = "缺本次评价"
 _REDISTRIBUTABLE_LICENSES = frozenset({
     "apache-2.0", "bsd-2-clause", "bsd-3-clause", "cc0-1.0", "cc-by-4.0", "cc-by-sa-4.0", "mit",
     "允许导出附件",
@@ -107,9 +109,11 @@ def research_trial_strategy(study_id: str, trial: dict, account: dict | None = N
     return actual
 
 
-def _trial_evidence(root: Path, study_id: str, trial: dict) -> tuple[str | None, dict]:
+def _trial_evidence(root: Path, study_id: str, trial: dict) -> tuple[str | None, dict, str | None]:
+    """核账户定义、运行号及同次评价；返回（核实的策略、同次评价、冲突或缺证说明）。"""
     run_id = trial.get("run_id")
     manifest = None
+    run_dir = None
     if isinstance(run_id, str) and re.fullmatch(r"[A-Za-z0-9_-]+", run_id):
         backtests = root / "backtests"
         run_dir = backtests / run_id
@@ -118,14 +122,108 @@ def _trial_evidence(root: Path, study_id: str, trial: dict) -> tuple[str | None,
             manifest = json.loads(path.read_text(encoding="utf-8"))
     try:
         owner = research_trial_strategy(study_id, trial, manifest)
-    except ValueError:
-        return None, {}
+    except ValueError as error:
+        # 归属冲突保留具体原因并占该试验位置；该行状态与错挂账户的通过字段全部屏蔽。
+        try:
+            claimed = research_trial_strategy(study_id, trial)
+        except ValueError:
+            claimed = None
+        return claimed, {}, f"{_CONFLICT_ISSUE}：{error}"
     if manifest is None:
-        return owner, {}
+        return owner, {}, None
     path = run_dir / "evaluation.json"
     evaluation = (json.loads(path.read_text(encoding="utf-8"))
                   if path.resolve().is_relative_to(run_dir) and path.is_file() else {})
-    return owner, evaluation
+    if not evaluation:
+        return owner, {}, f"{_MISSING_EVALUATION_ISSUE}：{run_id} 未发布本次评价"
+    return owner, evaluation, None
+
+
+def _record_states(trial: dict, evaluation: dict, issue: str | None) -> dict:
+    """冲突行整行屏蔽；其余只把本条状态与同次评价交给 research_trial_states。"""
+    if issue and issue.startswith(_CONFLICT_ISSUE):
+        return research_trial_states({}, {})
+    return research_trial_states(trial, evaluation)
+
+
+def _credible_explicit(trial: dict, evaluation: dict, issue: str | None) -> dict:
+    """进度汇总只取可采信的显式字段；冲突行不贡献任何状态。"""
+    if issue and issue.startswith(_CONFLICT_ISSUE):
+        return {}
+    states = _explicit_states(trial)
+    # 调度器只在原评价的研究状态受阻时写入 blocked。
+    if trial.get("status") == "blocked":
+        states.setdefault("research_status", "blocked")
+    states.update(_explicit_states(evaluation))
+    return states
+
+
+def _main_trial(study_id: str, strategy_id: str) -> str | None:
+    """只有 phase2 低波动研究的 final_main 决定主结论。"""
+    return "final_main" if study_id == "phase2-lowvol" and strategy_id == "low_volatility" else None
+
+
+def summarize_trials(
+    study_id: str, strategy_id: str,
+    records: list[tuple[str | None, dict, dict, str | None]],
+) -> dict:
+    """按原重试顺序保留每个试验的最后一条；只有 final_main 决定主结论。
+
+    每项依次为核实的策略、原试验记录、同次评价和说明；缺证或冲突同样占该位置。
+    研究进度单独汇总，且不得把主试验的执行、结论或经济状态填进去。
+    """
+    main_trial = _main_trial(study_id, strategy_id)
+    own: dict = {}
+    development_validation: list[dict] = []
+    latest_failure = None
+    progress_states: dict = {}
+    progress_trial = None
+    for owner, trial, evaluation, issue in records:
+        trial_id = trial.get("trial_id")
+        conflict = bool(issue and issue.startswith(_CONFLICT_ISSUE))
+        # 归属无法解析的末次主试验仍占该试验位置，不能回退到更早的通过记录。
+        occupies = owner == strategy_id or (conflict and (trial_id in own or trial_id == main_trial))
+        status = {
+            "trial_id": trial_id, "run_id": trial.get("run_id"), "status": trial.get("status"),
+            **_record_states(trial, evaluation, issue),
+        }
+        if issue:
+            status["issue"] = issue
+        if trial.get("detail"):
+            status["detail"] = trial["detail"]
+        if trial.get("status") == "failed":
+            latest_failure = status
+        if (trial.get("phase") == "development_validation"
+                or (isinstance(trial_id, str) and trial_id.startswith("dev_"))):
+            development_validation.append(status)
+        if not occupies:
+            continue
+        own.pop(trial_id, None)
+        own[trial_id] = status
+        if trial_id != main_trial:
+            progress_states.update(_credible_explicit(trial, evaluation, issue))
+            progress_trial = trial_id
+    unknown = research_trial_states({}, {})
+    progress = {**unknown, **progress_states}
+    if main_trial is None:
+        return {
+            "statuses": next(reversed(own.values()), unknown),
+            "progress": progress, "progress_trial": progress_trial,
+            "diagnostics": [], "latest_failure": latest_failure,
+        }
+    final_main = own.get(main_trial)
+    summary = {
+        "statuses": final_main or {
+            **unknown, "trial_id": main_trial, "status": "missing", "economic_status": "not_evaluated",
+        },
+        "progress": progress,
+        "progress_trial": progress_trial,
+        "diagnostics": [own[key] for key in ("final_double_costs", "final_capacity") if key in own],
+        "latest_failure": latest_failure,
+    }
+    if final_main is None:
+        summary["development_validation"] = development_validation
+    return summary
 
 
 def _explicit_states(record: dict) -> dict:
@@ -156,28 +254,37 @@ def read_strategy_asset(root: Path, strategy_id: str) -> dict:
     states = {}
     for trial in trials:
         states.update(_explicit_states(trial))
+    summary = None
     for study_id in item.get("study_ids", ()):
         path = root / "research" / _identifier(study_id) / "trials.jsonl"
         if not path.resolve().is_relative_to(path.parent):
             continue
+        records = []
+        main_trial = _main_trial(study_id, strategy_id)
         for trial in _records(path):
-            owner, evaluation = _trial_evidence(root, study_id, trial)
-            if owner == strategy_id:
-                trial_states = _explicit_states(trial)
-                # 调度器只在原评价的研究状态受阻时写入 blocked。
-                if trial.get("status") == "blocked":
-                    trial_states.setdefault("research_status", "blocked")
-                states.update(trial_states)
-                states.update(_explicit_states(evaluation))
-                if evaluation:
-                    trial = {**trial, "evaluation": evaluation}
-            trials.append(trial)
+            owner, evaluation, issue = _trial_evidence(root, study_id, trial)
+            records.append((owner, trial, evaluation, issue))
+            row = dict(trial)
+            if owner == strategy_id and evaluation:
+                row["evaluation"] = evaluation
+            if issue:
+                row["issue"] = issue
+            trials.append(row)
+            # 研究进度只取非主试验的可采信状态；主结论由 summary 单列。
+            if owner == strategy_id and trial.get("trial_id") != main_trial:
+                states.update(_credible_explicit(trial, evaluation, issue))
+        study_summary = summarize_trials(study_id, strategy_id, records)
+        if summary is None or any(owner == strategy_id for owner, *_ in records):
+            summary = study_summary
+    if summary is None:
+        summary = summarize_trials("", strategy_id, [])
     states.update(_explicit_states(item.get("statuses", {})))
     return {
         "strategy_id": strategy_id,
         **{key: item.get(key) for key in _FIELDS},
         **({"attachment_licenses": item["attachment_licenses"]} if item.get("attachment_licenses") else {}),
         "trials": trials,
+        "summary": summary,
         "statuses": {
             "evidence_import": "imported" if imported else "catalogued",
             "execution_adapter": "registered" if strategy_id in SIGNAL_STRATEGIES else "collected",
