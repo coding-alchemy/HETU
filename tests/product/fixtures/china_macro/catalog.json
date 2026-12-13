@@ -1030,5 +1030,277 @@
         "m550.md"
       ]
     ]
+  },
+  "CM14/level/01": {
+    "task": [
+      [
+        "inputs/tasks.md",
+        "T10"
+      ],
+      [
+        "inputs/tasks.md",
+        "T14"
+      ]
+    ],
+    "material": [],
+    "assets": [
+      [
+        "assets/state-capital-level-library.md",
+        "library.md"
+      ],
+      [
+        "assets/state-capital-calendar.csv",
+        "calendar.csv"
+      ],
+      [
+        "assets/state-capital-closes.csv",
+        "closes.csv"
+      ],
+      [
+        "assets/state-capital-index-method.md",
+        "index-method.md"
+      ]
+    ],
+    "context": "new",
+    "as_of": [
+      "2026-06-30T12:00:00+08:00"
+    ]
+  },
+  "CM14/actions/01": {
+    "task": [
+      [
+        "inputs/tasks.md",
+        "T10"
+      ],
+      [
+        "inputs/tasks.md",
+        "T14A"
+      ]
+    ],
+    "material": [],
+    "assets": [
+      [
+        "assets/state-capital-actions-library.md",
+        "library.md"
+      ],
+      [
+        "assets/state-capital-calendar.csv",
+        "calendar.csv"
+      ],
+      [
+        "assets/state-capital-closes.csv",
+        "closes.csv"
+      ],
+      [
+        "assets/state-capital-index-method.md",
+        "index-method.md"
+      ],
+      [
+        "assets/state-capital-actions-archive.md",
+        "archive.md"
+      ],
+      [
+        "assets/state-capital-actions.md",
+        "actions.md"
+      ],
+      [
+        "assets/state-capital-holdings.csv",
+        "holdings.csv"
+      ]
+    ],
+    "context": "new",
+    "as_of": [
+      "2026-06-30T12:00:00+08:00"
+    ]
+  },
+  "CM14/sparse/01": {
+    "task": [
+      [
+        "inputs/tasks.md",
+        "T10"
+      ],
+      [
+        "inputs/tasks.md",
+        "T14A"
+      ]
+    ],
+    "material": [],
+    "assets": [
+      [
+        "assets/state-capital-actions-library.md",
+        "library.md"
+      ],
+      [
+        "assets/state-capital-calendar.csv",
+        "calendar.csv"
+      ],
+      [
+        "assets/state-capital-closes.csv",
+        "closes.csv"
+      ],
+      [
+        "assets/state-capital-index-method.md",
+        "index-method.md"
+      ],
+      [
+        "assets/state-capital-sparse-archive.md",
+        "archive.md"
+      ],
+      [
+        "assets/state-capital-sparse-actions.md",
+        "actions.md"
+      ],
+      [
+        "assets/state-capital-holdings.csv",
+        "holdings.csv"
+      ]
+    ],
+    "context": "new",
+    "as_of": [
+      "2026-06-30T12:00:00+08:00"
+    ]
+  },
+  "CM14/full/01": {
+    "task": [
+      [
+        "inputs/tasks.md",
+        "T10"
+      ],
+      [
+        "inputs/tasks.md",
+        "T12"
+      ]
+    ],
+    "material": [
+      [
+        "inputs/facts.md",
+        "F17"
+      ],
+      [
+        "inputs/facts.md",
+        "F03"
+      ],
+      [
+        "inputs/facts.md",
+        "F04"
+      ],
+      [
+        "inputs/facts.md",
+        "F10"
+      ],
+      [
+        "inputs/facts.md",
+        "F11"
+      ],
+      [
+        "inputs/facts.md",
+        "F12"
+      ],
+      [
+        "inputs/facts.md",
+        "F16"
+      ]
+    ],
+    "assets": [
+      [
+        "assets/state-capital-full-library.md",
+        "library.md"
+      ],
+      [
+        "assets/integration-library.md",
+        "macro-library.md"
+      ],
+      [
+        "assets/integration-release.md",
+        "m410.md"
+      ],
+      [
+        "assets/integration-policy.md",
+        "m420.md"
+      ],
+      [
+        "assets/integration-gdp-index.md",
+        "m430.md"
+      ],
+      [
+        "assets/integration-gdp-archive.md",
+        "m431.md"
+      ],
+      [
+        "assets/transmission-policy.md",
+        "m320.md"
+      ],
+      [
+        "assets/public-netfin.html",
+        "r212.html"
+      ],
+      [
+        "assets/state-capital-calendar.csv",
+        "calendar.csv"
+      ],
+      [
+        "assets/state-capital-closes.csv",
+        "closes.csv"
+      ],
+      [
+        "assets/state-capital-index-method.md",
+        "index-method.md"
+      ],
+      [
+        "assets/state-capital-actions-archive.md",
+        "archive.md"
+      ],
+      [
+        "assets/state-capital-actions.md",
+        "actions.md"
+      ],
+      [
+        "assets/state-capital-holdings.csv",
+        "holdings.csv"
+      ],
+      [
+        "assets/state-capital-project.md",
+        "project.md"
+      ],
+      [
+        "assets/state-capital-feedback.csv",
+        "feedback.csv"
+      ],
+      [
+        "assets/state-capital-fiscal-history.csv",
+        "fiscal-history.csv"
+      ]
+    ],
+    "context": "new",
+    "as_of": [
+      "2026-06-30T12:00:00+08:00"
+    ]
+  },
+  "CM14/industry/01": {
+    "task": [
+      [
+        "inputs/tasks.md",
+        "T10"
+      ],
+      [
+        "inputs/tasks.md",
+        "T14I"
+      ]
+    ],
+    "material": [],
+    "assets": [
+      [
+        "assets/state-capital-industry-library.md",
+        "library.md"
+      ],
+      [
+        "assets/state-capital-project.md",
+        "project.md"
+      ]
+    ],
+    "context": "new",
+    "as_of": [
+      "2026-06-30T12:00:00+08:00"
+    ]
   }
 }

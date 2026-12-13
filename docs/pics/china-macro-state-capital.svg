@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="868" viewBox="0 0 1080 868" role="img" aria-labelledby="caption desc">
+<title id="caption">模拟日频行情，第 75 分位  ·  高位区</title>
+<desc id="desc">卖出仅 1 日，不能判断是否偏向高位。近期折线为 M13 至 M24 的 240 个模拟交易日。历史参照起于 M1。M15 买入日不详，仅展示该月分位范围，不计入日样本。</desc>
+<rect x="0" y="0" width="1080" height="868" fill="#ffffff"/>
+<g font-family="PingFang SC,Microsoft YaHei,Noto Sans CJK SC,Arial,sans-serif">
+<text x="33" y="43" fill="#152f44" font-size="26" font-weight="700" text-anchor="start">第 75 分位  ·  高位区</text>
+<text x="1044" y="40" fill="#aa4615" font-size="16" font-weight="650" text-anchor="end">示意图   /   全部为模拟数据</text>
+<text x="33" y="79" fill="#48637a" font-size="16" font-weight="600" text-anchor="start">宽基收盘分位   /   M13–M24</text>
+<path d="M345 74 L376 74" stroke="#214c85" stroke-width="3"/>
+<text x="387" y="80" fill="#48637a" font-size="15" font-weight="500" text-anchor="start">每日收盘</text>
+<path d="M501 65 l8 16 h-16 Z" fill="#006f62" stroke="white" stroke-width="2"/>
+<text x="517" y="80" fill="#006f62" font-size="15" font-weight="600" text-anchor="start">买入日</text>
+<path d="M601 81 l8 -16 h-16 Z" fill="#aa4615" stroke="white" stroke-width="2"/>
+<text x="617" y="80" fill="#aa4615" font-size="15" font-weight="600" text-anchor="start">卖出日</text>
+<path d="M703 65l8 8-8 8-8-8Z" fill="white" stroke="#537089" stroke-width="2"/>
+<text x="722" y="80" fill="#48637a" font-size="15" font-weight="500" text-anchor="start">仅知披露日</text>
+<text x="1045" y="80" fill="#48637a" font-size="15" font-weight="500" text-anchor="end">标注为前收盘 → 当日收盘</text>
+<g id="prices">
+<rect x="80" y="112" width="922" height="62.5" fill="#fcf0e4"/>
+<rect x="80" y="299.5" width="922" height="62.5" fill="#e2f5ef"/>
+<path d="M80 112 L1002 112" stroke="#bdcdd8" stroke-width="1"/>
+<text x="65" y="117" fill="#48637a" font-size="15" font-weight="500" text-anchor="end">100</text>
+<path d="M80 174.5 L1002 174.5" stroke="#bdcdd8" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="65" y="179.5" fill="#48637a" font-size="15" font-weight="500" text-anchor="end">75</text>
+<path d="M80 237 L1002 237" stroke="#bdcdd8" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="65" y="242" fill="#48637a" font-size="15" font-weight="500" text-anchor="end">50</text>
+<path d="M80 299.5 L1002 299.5" stroke="#bdcdd8" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="65" y="304.5" fill="#48637a" font-size="15" font-weight="500" text-anchor="end">25</text>
+<path d="M80 362 L1002 362" stroke="#bdcdd8" stroke-width="1"/>
+<text x="65" y="367" fill="#48637a" font-size="15" font-weight="500" text-anchor="end">0</text>
+<text x="95" y="146" fill="#aa4615" font-size="16" font-weight="600" text-anchor="start">高位区</text>
+<text x="95" y="340" fill="#006f62" font-size="16" font-weight="600" text-anchor="start">低位区</text>
+<text x="116.65" y="390" fill="#48637a" font-size="15" font-weight="500" text-anchor="middle">M13</text>
+<path d="M80 362 L80 369" stroke="#b7c6d1" stroke-width="1"/>
+<text x="193.8" y="390" fill="#48637a" font-size="15" font-weight="500" text-anchor="middle">M14</text>
+<path d="M157.15 362 L157.15 369" stroke="#b7c6d1" stroke-width="1"/>
+<text x="270.96" y="390" fill="#48637a" font-size="15" font-weight="500" text-anchor="middle">M15</text>
+<path d="M234.31 362 L234.31 369" stroke="#b7c6d1" stroke-width="1"/>
+<text x="348.11" y="390" fill="#48637a" font-size="15" font-weight="500" text-anchor="middle">M16</text>
+<path d="M311.46 362 L311.46 369" stroke="#b7c6d1" stroke-width="1"/>
+<text x="425.27" y="390" fill="#48637a" font-size="15" font-weight="500" text-anchor="middle">M17</text>
+<path d="M388.62 362 L388.62 369" stroke="#b7c6d1" stroke-width="1"/>
+<text x="502.42" y="390" fill="#48637a" font-size="15" font-weight="500" text-anchor="middle">M18</text>
+<path d="M465.77 362 L465.77 369" stroke="#b7c6d1" stroke-width="1"/>
+<text x="579.58" y="390" fill="#48637a" font-size="15" font-weight="500" text-anchor="middle">M19</text>
+<path d="M542.93 362 L542.93 369" stroke="#b7c6d1" stroke-width="1"/>
+<text x="656.73" y="390" fill="#48637a" font-size="15" font-weight="500" text-anchor="middle">M20</text>
+<path d="M620.08 362 L620.08 369" stroke="#b7c6d1" stroke-width="1"/>
+<text x="733.89" y="390" fill="#48637a" font-size="15" font-weight="500" text-anchor="middle">M21</text>
+<path d="M697.24 362 L697.24 369" stroke="#b7c6d1" stroke-width="1"/>
+<text x="811.04" y="390" fill="#48637a" font-size="15" font-weight="500" text-anchor="middle">M22</text>
+<path d="M774.39 362 L774.39 369" stroke="#b7c6d1" stroke-width="1"/>
+<text x="888.2" y="390" fill="#48637a" font-size="15" font-weight="500" text-anchor="middle">M23</text>
+<path d="M851.55 362 L851.55 369" stroke="#b7c6d1" stroke-width="1"/>
+<text x="965.35" y="390" fill="#48637a" font-size="15" font-weight="500" text-anchor="middle">M24</text>
+<path d="M928.7 362 L928.7 369" stroke="#b7c6d1" stroke-width="1"/>
+<polyline points="80,222 83.86,224.5 87.72,217 91.57,224.5 95.43,227 99.29,219.5 103.15,227 107,234.5 110.86,217 114.72,214.5 118.58,207 122.44,207 126.29,222 130.15,237 134.01,242 137.87,259.5 141.72,269.5 145.58,264.5 149.44,267 153.3,262 157.15,269.5 161.01,284.5 164.87,299.5 168.73,307 172.59,327 176.44,339.5 180.3,349.5 184.16,349.5 188.02,332 191.87,332 195.73,327 199.59,324.5 203.45,317 207.31,317 211.16,302 215.02,294.5 218.88,297 222.74,284.5 226.59,277 230.45,287 234.31,287 238.17,294.5 242.03,299.5 245.88,287 249.74,287 253.6,297 257.46,294.5 261.31,282 265.17,279.5 269.03,269.5 272.89,269.5 276.74,257 280.6,247 284.46,237 288.32,234.5 292.18,222 296.03,219.5 299.89,214.5 303.75,199.5 307.61,197 311.46,209.5 315.32,202 319.18,204.5 323.04,207 326.9,214.5 330.75,222 334.61,229.5 338.47,224.5 342.33,232 346.18,227 350.04,219.5 353.9,219.5 357.76,207 361.62,207 365.47,204.5 369.33,199.5 373.19,187 377.05,187 380.9,177 384.76,167 388.62,167 392.48,154.5 396.33,142 400.19,147 404.05,139.5 407.91,144.5 411.77,154.5 415.62,147 419.48,147 423.34,159.5 427.2,157 431.05,154.5 434.91,167 438.77,169.5 442.63,169.5 446.49,172 450.34,152 454.2,144.5 458.06,149.5 461.92,139.5 465.77,139.5 469.63,132 473.49,134.5 477.35,147 481.21,157 485.06,149.5 488.92,152 492.78,162 496.64,157 500.49,164.5 504.35,169.5 508.21,164.5 512.07,174.5 515.92,189.5 519.78,184.5 523.64,192 527.5,197 531.36,199.5 535.21,219.5 539.07,232 542.93,232 546.79,239.5 550.64,244.5 554.5,239.5 558.36,244.5 562.22,244.5 566.08,239.5 569.93,254.5 573.79,259.5 577.65,252 581.51,254.5 585.36,247 589.22,242 593.08,244.5 596.94,244.5 600.79,242 604.65,259.5 608.51,267 612.37,269.5 616.23,269.5 620.08,274.5 623.94,279.5 627.8,299.5 631.66,302 635.51,307 639.37,322 643.23,327 647.09,332 650.95,342 654.8,334.5 658.66,342 662.52,339.5 666.38,332 670.23,329.5 674.09,332 677.95,324.5 681.81,322 685.67,324.5 689.52,304.5 693.38,294.5 697.24,294.5 701.1,284.5 704.95,287 708.81,279.5 712.67,269.5 716.53,269.5 720.38,269.5 724.24,252 728.1,247 731.96,239.5 735.82,229.5 739.67,232 743.53,244.5 747.39,237 751.25,244.5 755.1,247 758.96,244.5 762.82,249.5 766.68,249.5 770.54,247 774.39,259.5 778.25,264.5 782.11,254.5 785.97,254.5 789.82,247 793.68,239.5 797.54,242 801.4,237 805.26,224.5 809.11,234.5 812.97,232 816.83,227 820.69,227 824.54,212 828.4,202 832.26,212 836.12,202 839.97,194.5 843.83,202 847.69,194.5 851.55,189.5 855.41,199.5 859.26,189.5 863.12,187 866.98,197 870.84,197 874.69,202 878.55,209.5 882.41,204.5 886.27,207 890.13,212 893.98,194.5 897.84,184.5 901.7,187 905.56,179.5 909.41,182 913.27,182 917.13,169.5 920.99,174.5 924.85,182 928.7,174.5 932.56,177 936.42,182 940.28,179.5 944.13,197 947.99,194.5 951.85,189.5 955.71,187 959.56,184.5 963.42,174.5 967.28,174.5 971.14,169.5 975,167 978.85,174.5 982.71,182 986.57,177 990.43,177 994.28,169.5 998.14,169.5 1002,174.5" stroke="#214c85" fill="none" stroke-width="2.7" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="1002" cy="174.5" r="7" fill="#214c85" stroke="#fff" stroke-width="2"/>
+<text x="1030" y="180.5" fill="#214c85" font-size="20" font-weight="700" text-anchor="middle">75</text>
+</g>
+<g id="events">
+<path d="M195.73 317 l10 20 h-20 Z" fill="#006f62" stroke="white" stroke-width="2"/>
+<path d="M204.73 330 L219.73 342" stroke="#006f62" stroke-width="1.4"/>
+<text x="224.73" y="346" fill="#006f62" font-size="15" font-weight="650" text-anchor="start">12 → 14</text>
+<path d="M346.18 217 l10 20 h-20 Z" fill="#006f62" stroke="white" stroke-width="2"/>
+<text x="346.18" y="254" fill="#006f62" font-size="15" font-weight="650" text-anchor="middle">52 → 54</text>
+<path d="M658.66 332 l10 20 h-20 Z" fill="#006f62" stroke="white" stroke-width="2"/>
+<path d="M667.66 345 L682.66 346" stroke="#006f62" stroke-width="1.4"/>
+<text x="687.66" y="350" fill="#006f62" font-size="15" font-weight="650" text-anchor="start">11 → 8</text>
+<path d="M469.63 142 l10 -20 h-20 Z" fill="#aa4615" stroke="white" stroke-width="2"/>
+<path d="M478.63 130 L492.63 126" stroke="#aa4615" stroke-width="1.4"/>
+<text x="497.63" y="131" fill="#aa4615" font-size="15" font-weight="650" text-anchor="start">89 → 92</text>
+<text x="66" y="424" fill="#48637a" font-size="15" font-weight="500" text-anchor="end">记录</text>
+<path d="M80 419 L223 419" stroke="#bfced9" stroke-width="1.2" stroke-dasharray="4 4"/>
+<rect x="234.31" y="413" width="73.3" height="12" fill="#d6caec"/>
+<path d="M234.31 411 L234.31 427" stroke="#6a5099" stroke-width="2"/>
+<path d="M307.61 411 L307.61 427" stroke="#6a5099" stroke-width="2"/>
+<text x="321" y="424" fill="#6a5099" font-size="16" font-weight="550" text-anchor="start">M15 内买入，具体日期未披露</text>
+<path d="M563 419 L703 419" stroke="#bfced9" stroke-width="1.2" stroke-dasharray="4 4"/>
+<path d="M726 410l9 9-9 9-9-9Z" fill="white" stroke="#537089" stroke-width="2"/>
+<text x="744" y="424" fill="#48637a" font-size="16" font-weight="500" text-anchor="start">已增持，操作日未披露</text>
+</g>
+<path d="M34 448 L1046 448" stroke="#cad7e1" stroke-width="1"/>
+<text x="34" y="483" fill="#152f44" font-size="22" font-weight="700" text-anchor="start">历史买卖日与当前水位</text>
+<text x="1046" y="481" fill="#48637a" font-size="16" font-weight="550" text-anchor="end">参照期   /   M1 至 M24 末日的前一交易日</text>
+<text x="34" y="516" fill="#aa4615" font-size="16" font-weight="650" text-anchor="start">卖出仅 1 日，不能判断是否偏向高位</text>
+<text x="1046" y="516" fill="#48637a" font-size="15" font-weight="500" text-anchor="end">距离单位为分位点</text>
+<g id="comparison">
+<rect x="137" y="552" width="139" height="196" fill="#e2f5ef"/>
+<rect x="554" y="552" width="139" height="196" fill="#fcf0e4"/>
+<text x="34" y="548" fill="#48637a" font-size="14" font-weight="500" text-anchor="start">收盘分位</text>
+<text x="805" y="548" fill="#48637a" font-size="15" font-weight="600" text-anchor="middle">距中位数</text>
+<text x="967" y="548" fill="#48637a" font-size="15" font-weight="600" text-anchor="middle">距最近样本</text>
+<path d="M734 541 L734 748" stroke="#d8e1e7" stroke-width="1"/>
+<path d="M878 541 L878 680" stroke="#d8e1e7" stroke-width="1"/>
+<text x="554" y="544" fill="#214c85" font-size="15" font-weight="650" text-anchor="middle">当前 75</text>
+<path d="M137 552 L137 754" stroke="#b9c6cf" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="137" y="774" fill="#48637a" font-size="15" font-weight="600" text-anchor="middle">0</text>
+<path d="M276 552 L276 754" stroke="#b9c6cf" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="276" y="774" fill="#48637a" font-size="15" font-weight="600" text-anchor="middle">25</text>
+<path d="M415 552 L415 754" stroke="#b9c6cf" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="415" y="774" fill="#48637a" font-size="15" font-weight="600" text-anchor="middle">50</text>
+<path d="M554 552 L554 754" stroke="#b9c6cf" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="554" y="774" fill="#48637a" font-size="15" font-weight="600" text-anchor="middle">75</text>
+<path d="M693 552 L693 754" stroke="#b9c6cf" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="693" y="774" fill="#48637a" font-size="15" font-weight="600" text-anchor="middle">100</text>
+<text x="206.5" y="774" fill="#006f62" font-size="14" font-weight="550" text-anchor="middle">低位</text>
+<text x="623.5" y="774" fill="#aa4615" font-size="14" font-weight="550" text-anchor="middle">高位</text>
+<path d="M554 553 L554 748" stroke="#214c85" stroke-width="1.8" stroke-dasharray="5 4"/>
+<text x="34" y="588" fill="#006f62" font-size="16" font-weight="650" text-anchor="start">买入  3 日</text>
+<path d="M137 582 L693 582" stroke="#b9c6cf" stroke-width="1.3"/>
+<path d="M181.48 574 l8 16 h-16 Z" fill="#006f62" stroke="white" stroke-width="2"/>
+<text x="181.48" y="608" fill="#006f62" font-size="15" font-weight="600" text-anchor="middle">8</text>
+<path d="M214.84 574 l8 16 h-16 Z" fill="#006f62" stroke="white" stroke-width="2"/>
+<text x="214.84" y="608" fill="#006f62" font-size="15" font-weight="600" text-anchor="middle">14</text>
+<circle cx="437.24" cy="582" r="11" fill="#fff" stroke="#006f62" stroke-width="1.3"/>
+<path d="M437.24 574 l8 16 h-16 Z" fill="#006f62" stroke="white" stroke-width="2"/>
+<text x="437.24" y="608" fill="#006f62" font-size="15" font-weight="600" text-anchor="middle">54</text>
+<text x="805" y="588" fill="#152f44" font-size="18" font-weight="550" text-anchor="middle">61</text>
+<text x="967" y="588" fill="#152f44" font-size="18" font-weight="550" text-anchor="middle">21</text>
+<text x="228.84" y="566" fill="#006f62" font-size="14" font-weight="600" text-anchor="middle">中位数 14</text>
+<text x="34" y="654" fill="#aa4615" font-size="16" font-weight="650" text-anchor="start">卖出  1 日</text>
+<path d="M137 648 L693 648" stroke="#b9c6cf" stroke-width="1.3"/>
+<circle cx="648.52" cy="648" r="11" fill="#fff" stroke="#aa4615" stroke-width="1.3"/>
+<path d="M648.52 656 l8 -16 h-16 Z" fill="#aa4615" stroke="white" stroke-width="2"/>
+<text x="648.52" y="674" fill="#aa4615" font-size="15" font-weight="600" text-anchor="middle">92</text>
+<text x="805" y="654" fill="#152f44" font-size="18" font-weight="550" text-anchor="middle">17</text>
+<text x="967" y="654" fill="#152f44" font-size="18" font-weight="550" text-anchor="middle">17</text>
+<text x="648.52" y="633" fill="#aa4615" font-size="14" font-weight="600" text-anchor="middle">单例</text>
+<path d="M34 686 L1046 686" stroke="#cad7e1" stroke-width="1"/>
+<text x="34" y="714" fill="#6a5099" font-size="16" font-weight="650" text-anchor="start">期间买入</text>
+<text x="34" y="737" fill="#48637a" font-size="15" font-weight="500" text-anchor="start">M15</text>
+<path d="M137 716 L693 716" stroke="#b9c6cf" stroke-width="1.3"/>
+<rect x="276" y="710" width="227.96" height="12" fill="#d6caec"/>
+<path d="M276 707 L276 725" stroke="#6a5099" stroke-width="2"/>
+<path d="M503.96 707 L503.96 725" stroke="#6a5099" stroke-width="2"/>
+<text x="276" y="743" fill="#6a5099" font-size="15" font-weight="600" text-anchor="middle">25</text>
+<text x="503.96" y="743" fill="#6a5099" font-size="15" font-weight="600" text-anchor="middle">66</text>
+<text x="890" y="712" fill="#6a5099" font-size="16" font-weight="600" text-anchor="middle">距区间内各日  9–50</text>
+<text x="890" y="737" fill="#48637a" font-size="14" font-weight="500" text-anchor="middle">日期未定，单列比较</text>
+</g>
+<path d="M34 792 L1046 792" stroke="#cad7e1" stroke-width="1"/>
+<text x="34" y="818" fill="#152f44" font-size="16" font-weight="550" text-anchor="start">圆圈标出各侧与当前分位最接近的实际样本。紫色带表示已知买入期间及其收盘分位范围，不计入日样本。</text>
+<text x="34" y="847" fill="#48637a" font-size="15" font-weight="500" text-anchor="start">近 12 个月共 240 个模拟交易日，每日与此前 750 日比较。低位 ≤ 25，高位 ≥ 75。收盘分位无法确定盘中成交水位。</text>
+</g></svg>

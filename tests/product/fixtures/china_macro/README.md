@@ -80,3 +80,19 @@ materialize_input("CM09", "main", "01", Path("/tmp/新的输出目录"),
 当前26个选择；CM13/main/01与CM13/limited/01使用同一materialize_input及root参数，均context=new，合成截止2026-11-20T12:00:00+08:00。每项10文件：task.md、空material.md、selection.json、library.md、m500.md、m510.csv、m520.csv、m530.csv、m540.md、m550.md。main使用完整月表，limited使用缺期/版本断点月表；季度及年度表、正式多年方案和执行披露复用。
 
 源catalog、评分、本README及其他研究结果留在评审侧；研究者只获当前生成目录及四文件Skill。原24选择和原评分保持，新输入边界与污染负例见[test_china_macro_history_inputs.py](../../skill/test_china_macro_history_inputs.py)。材料为合成，不是真实统计或商业授权；输入检查不代替实际研究。
+
+## 10. CM14 A 股水位与国家资本传导
+
+新增五个新上下文选择，截止时点为合成的 `2026-06-30T12:00:00+08:00`。生成方式沿用 §3，显式指定本目录及 `CM14/<variant>/01`。
+
+| 选择 | 本次收到的原始资料 |
+| --- | --- |
+| level | 独立开休市表、三指数日收盘、指数身份和发布时间 |
+| actions | level 的行情，加双向目录、执行原文和原始份额表 |
+| sparse | 同一行情和份额表，加不完整卖出目录和对应公告版本 |
+| full | CM12/main 的 T10、T12 原任务及同截止原档案和事实，加 actions、财政连续表、市场反馈及资金与项目原文 |
+| industry | 仅产业资金与项目原件，含退出及晚发资料 |
+
+level、actions、sparse 和 industry 复用 T10 的离线边界。full 只用 T10、T12 的普通宏观问题，额外的水位与资金提示已从现行选择移除，旧派发保留在原验收输入。新增档案链接回 CM12 的原目录。原 CM01–CM13 选择及评分保持。合成代码名称用于核口径，不可作真实行情。变体只在独立当次目录调整必要原始记录，评分和未来阶段输入留在评审侧。
+
+[输入检查](../../skill/test_china_macro_state_capital_inputs.py)覆盖附件、时点、局部变体和评分隔离。允许真实资料与合成研究分开验收，输入全绿不能代替实际报告、证据和成图核查。
