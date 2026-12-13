@@ -1,5 +1,7 @@
 """Read separately licensed domain facts from a published local snapshot."""
 
+import json
+
 import pytest
 
 from factor_cases import example_query, local_fact_source
@@ -35,7 +37,6 @@ def test_selected_local_domain_facts(tmp_path, factor_id, table, field, expected
 
 
 def _paid_supplementary_ep(tmp_path, report_period):
-    import json
     from dataclasses import replace
 
     from hetu_quant.data import DataStore
@@ -78,6 +79,33 @@ def _paid_supplementary_ep(tmp_path, report_period):
     ref = store.import_files(manifest, (path / "knowledge_evidence.csv",))
     query = replace(query, subjects=("A.SH",))
     return store, ref, query, grant_path, grant
+
+
+def test_factor_read_uses_snapshot_read_grant_without_a_purpose_list(tmp_path):
+    from hetu_quant.backtest_data import _purpose_allowed
+
+    store, ref, query, grant_path, grant = _paid_supplementary_ep(tmp_path, "2023Q4")
+    declaration = store.config["products"]["factor_input"]["permission"]
+    declaration.pop("allowed_uses", None)
+    grant.pop("allowed_uses")
+    grant_path.write_text(json.dumps({"grants": [grant]}))
+
+    result = compute_factor(store, ref, query)
+    assert result.rows[0]["value"] == pytest.approx(.06)
+    manifest = store.load_manifest(ref)
+    assert not _purpose_allowed(store, manifest, "knowledge_evidence", "factor_input", "backtest_low_volatility")
+
+    declaration["allowed_uses"] = ["daily_archive"]
+    assert not compute_factor(store, ref, query).rows
+    declaration.pop("allowed_uses")
+    grant["allowed_uses"] = ["daily_archive"]
+    grant_path.write_text(json.dumps({"grants": [grant]}))
+    assert not compute_factor(store, ref, query).rows
+
+    del grant["allowed_uses"]
+    grant["allowed_operations"] = ["import"]
+    grant_path.write_text(json.dumps({"grants": [grant]}))
+    assert not compute_factor(store, ref, query).rows
 
 
 @pytest.mark.parametrize("report_period", ["2023-12-31", "2023Q4", "unknown-period"])

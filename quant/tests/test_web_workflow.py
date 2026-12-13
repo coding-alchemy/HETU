@@ -286,7 +286,7 @@ def test_zero_seat_result_page_and_export(tmp_path, monkeypatch):
     assert "（无入选板块）" in _text(app), "零席位两榜如实显示为空"
     app.button(key="export_result").click().run()
     assert not app.exception
-    _, payload, name = app.session_state["export_payload"]
+    _, payload, name, _ = app.session_state["export_payload"]
     assert name.endswith(".zip")
     archive = zipfile.ZipFile(io.BytesIO(payload))
     names = set(archive.namelist())
@@ -401,7 +401,7 @@ def test_export_reads_existing_result(tmp_path, monkeypatch):
     app.selectbox(key="result_select").set_value(result.result_id).run()
     app.button(key="export_result").click().run()
     assert not app.exception
-    _, payload, name = app.session_state["export_payload"]
+    _, payload, name, _ = app.session_state["export_payload"]
     assert name.endswith(".zip")
     assert app.download_button(key="download_zip").label == "下载 ZIP"
     archive = zipfile.ZipFile(io.BytesIO(payload))
@@ -466,7 +466,7 @@ def test_result_export_is_bound_to_selection(tmp_path, monkeypatch):
     app.selectbox(key="result_select").set_value(second_id).run()
     assert "export_payload" not in app.session_state
     app.button(key="export_result").click().run()
-    selected, payload, _ = app.session_state["export_payload"]
+    selected, payload, _, _ = app.session_state["export_payload"]
     assert selected == second_id
     archive = zipfile.ZipFile(io.BytesIO(payload))
     assert json.loads(archive.read("limitations.json")) == ["synthetic second result limitation"]
@@ -1310,7 +1310,7 @@ def test_after_close_reopens_saved_result(tmp_path, monkeypatch):
     reopened.selectbox(key="result_select").set_value(close_id).run()
     assert "新调仓信号 2024-01-31" in _text(reopened)
     reopened.button(key="export_result").click().run()
-    selected, payload, _ = reopened.session_state["export_payload"]
+    selected, payload, _, _ = reopened.session_state["export_payload"]
     assert selected == close_id
     archive = zipfile.ZipFile(io.BytesIO(payload))
     assert json.loads(archive.read("result.json")) == frozen
@@ -1319,7 +1319,7 @@ def test_after_close_reopens_saved_result(tmp_path, monkeypatch):
     if reopened.selectbox:
         assert all(close_id not in widget.options for widget in reopened.selectbox if widget.key == "diff_select")
     reopened.button(key="export_result").click().run()
-    selected, payload, _ = reopened.session_state["export_payload"]
+    selected, payload, _, _ = reopened.session_state["export_payload"]
     assert selected == rank.result_id and "boards.csv" in zipfile.ZipFile(io.BytesIO(payload)).namelist()
 
 
@@ -1514,7 +1514,7 @@ def test_after_close_evidence_belongs_to_selected_signal(tmp_path, monkeypatch):
     revision_id = app.selectbox(key="result_select").value
 
     app.selectbox(key="result_select").set_value(original_id).run()
-    app.date_input(key="after_close_evaluation_through").set_value(date(2024, 2, 29))
+    app.date_input(key="after_close_evaluation_through").set_value(date(2024, 2, 29)).run()
     app.button(key="after_close_evaluate").click().run()
     assert not app.exception and not app.error
     evaluation_id = app.session_state["last_after_close_evaluation"]
@@ -1774,6 +1774,39 @@ def test_result_identity_and_failed_export(tmp_path, monkeypatch):
     page.run()
     assert any("missing-fixture-result" in item.value for item in page.warning)
     assert not page.exception and _jobs(root) == []
+
+
+def test_result_zip_requires_click_for_current_publication(tmp_path, monkeypatch):
+    from after_close_cases import JAN, make_after_close_source
+    from hetu_quant.after_close import generate_after_close
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("本次复验只生成无排名的隔离盘后发布")
+
+    monkeypatch.setattr("hetu_quant.after_close.run_ranking", unexpected)
+    monkeypatch.setattr("hetu_quant.ranking.run_ranking", unexpected)
+    first_store, first_input = make_after_close_source(tmp_path / "first", bars_through=JAN)
+    second_store, second_input = make_after_close_source(tmp_path / "second", bars_through=JAN)
+    root = tmp_path / "research"
+    first = generate_after_close(first_store, first_input, trade_date=JAN, output_root=root)
+    second = generate_after_close(second_store, second_input, trade_date=JAN, output_root=root)
+    monkeypatch.setenv("HETU_QUANT_ROOT", str(root))
+    monkeypatch.setenv("HETU_DATA_ROOT", str(second_store.root))
+    monkeypatch.setattr(app_module.tempfile, "tempdir", str(tmp_path))
+    page = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    page.sidebar.radio(key="page_nav").set_value("结果与导出").run()
+    page.selectbox(key="result_select").set_value(first.result_id).run()
+    page.selectbox(key="result_select").set_value(second.result_id)
+    page.button(key="export_result").click().run()
+    assert not page.exception
+    assert not list(tmp_path.glob("hetu-export-*/*.zip"))
+    assert "export_payload" not in page.session_state
+    page.run()
+    assert "export_payload" not in page.session_state
+    page.button(key="export_result").click().run()
+    exported, = tmp_path.glob("hetu-export-*/*.zip")
+    with zipfile.ZipFile(exported) as package:
+        assert json.loads(package.read("result.json"))["result_id"] == second.result_id
 
 
 def test_unreadable_ranking_details_preserve_usable_publication(tmp_path, monkeypatch):

@@ -23,4 +23,4 @@
 
 实际 Python 函数为 `hetu_quant.factors.breadth.breadth_above_ma_share`。证据中的实际输入、组件和结果可随教学样例复算。真实源缺少表、期间或可知字段时按本次计算显示具体缺口。该读数可作为未来同类对象相对同期基准研究的候选解释量，目前效果未验证，证据引用为空。
 
-工作台选择「教学样例」可下载 `breadth_above_ma_share.json`。公式反例节点为 `quant/tests/test_factor_sensitivity.py::test_changed_known_fact[breadth_above_ma_share]`。反例基于该原始样例变更，收据列出变化、独立预期与实际结果。
+在工作台展开「完整档案 · 公式与示例」并点击「用合成数据演示公式」，即可点击「下载本示例输入（JSON）」下载 `breadth_above_ma_share.json`（完成后可点击「返回本地数据试算」恢复研究草稿）。公式反例节点为 `quant/tests/test_factor_sensitivity.py::test_changed_known_fact[breadth_above_ma_share]`。反例基于该原始样例变更，收据列出变化、独立预期与实际结果。

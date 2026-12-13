@@ -10,10 +10,9 @@ from hetu_data.daily_store import listed_tables, scan_rows
 from hetu_data.library import _read_close_attestations
 from hetu_data.store import TABLE_SCHEMAS
 
-from .core import FactorFacts
+from .core import FactorFacts, daily_lookback_days
 from .sources import (
     _business_day,
-    _daily_window_size,
     _fields,
     _known,
     _native_records,
@@ -88,7 +87,8 @@ def _registered_supplementary_rows(store, registrations, dependencies, purpose, 
         values = row["values"]
         table = values["table_name"].removeprefix(_SUPPLEMENTARY_PREFIX)
         fields = dependencies.get(table)
-        if fields and _supplementary_rights(store, row, fields, purpose, operation):
+        candidates = (*fields, "code", "date", "source_ref") if fields and operation == "download" else fields
+        if candidates and _supplementary_rights(store, row, candidates, purpose, operation):
             groups[values["evidence_ref"], values["sha256"]].append(row)
     for (name, digest), rows in groups.items():
         originals = _read_close_attestations(store, name, digest, record_versions={
@@ -235,6 +235,19 @@ class DailyFactorFacts(FactorFacts):
         return self._calendars[key]
 
 
+def daily_calendar_rows(store, source, purpose, request, *, start=date.min, products=None):
+    if products is None:
+        products = listed_tables(store, source.sequence)
+    return [
+        row for product in products if product["table_name"] == "calendar"
+        for row in read_daily_facts(
+            store, source, "calendar", codes=(), start=start, end=request.trade_date, product_id=product["product_id"],
+            columns=("date", "is_trading_day", "product_id"), purpose=purpose,
+            as_of=request.cutoff, attest=True,
+        )["attested_records"] if row.get("date") and "is_trading_day" in row
+    ]
+
+
 def daily_factor_inputs(store, source, definition, request):
     """Read declared native inputs at the identical fixed reference and public cutoff."""
     from .cross_section import component_requests
@@ -243,24 +256,16 @@ def daily_factor_inputs(store, source, definition, request):
     dependencies = _fields(definition, request)
     requests = [request, *(child for _, child in component_requests(request).values())]
     stop = request.trade_date
-    left = []
-    for item in requests:
-        natural_days = item.parameters.get("months", 0) * 31 + 15
-        window_days = _daily_window_size(item) * 3
-        left.append(stop - timedelta(days=max(natural_days, window_days)))
-    start = min(left)
+    start = stop - timedelta(days=max(daily_lookback_days(item) for item in requests))
     table_products = listed_tables(store, source.sequence)
-    if any(table in dependencies for table in ("daily_bars", "index_bars")):
-        quotes = [row["product_id"] for row in table_products if row["table_name"] == "calendar"]
-        calendars = [
-            row for product in quotes for row in read_daily_facts(
-                store, source, "calendar", codes=(), start=start, end=stop, product_id=product,
-                columns=("date", "is_trading_day", "product_id"), purpose=definition.purpose,
-                as_of=request.cutoff, attest=True,
-            )["attested_records"] if row.get("date") and "is_trading_day" in row
-        ]
+    if {"daily_bars", "index_bars"} & dependencies.keys() or {"market_cap", "calendar"} <= dependencies.keys():
+        calendars = daily_calendar_rows(
+            store, source, definition.purpose, request, start=start, products=table_products,
+        )
         start = min(daily_storage_start(item, calendars) for item in requests)
-        tables = {"calendar": pd.DataFrame([row for row in calendars if row["date"] >= str(start)])}
+        tables = {"calendar": pd.DataFrame([
+            row for row in calendars if request.use_previous_session or row["date"] >= str(start)
+        ])}
     else:
         tables = {}
     if "daily_bars" in dependencies and request.factor_id != "traded_amount":
@@ -377,8 +382,9 @@ def _make_access_cache(store, trial, rows, operation):
             store, supplementary, dependencies, trial.purpose, operation,
         ):
             address = row["table"], row["day"], row["sequence"], row["ordinal"]
-            checked[address].add((index, None))
-            checked[address].update((index, field) for field in allowed)
+            if allowed:
+                checked[address].add((index, None))
+                checked[address].update((index, field) for field in allowed)
     return checked
 
 
@@ -391,8 +397,10 @@ def project_trial(store, trial, result, *, row_index, gap_index, operation, summ
                 raise ValueError("证据位置超出此次试算")
             inputs = [values[index]]
     access = _make_access_cache(store, trial, inputs, "download" if operation == "download" else "read")
+    withheld_input = False
 
     def project(value, withheld=()):
+        nonlocal withheld_input
         if isinstance(value, dict):
             hidden, references = {"_daily_witnesses"}, set(withheld)
             for table, day, sequence, ordinal, field in value.get("_daily_witnesses", ()):
@@ -400,7 +408,12 @@ def project_trial(store, trial, result, *, row_index, gap_index, operation, summ
                 if isinstance(field, list):
                     field = tuple(field)
                 if field not in rights:
-                    raise PermissionError
+                    if operation != "download" or not rights or (isinstance(field, tuple) and field[1] is None):
+                        raise PermissionError
+                    denied = field[1] if isinstance(field, tuple) else field
+                    hidden.update((denied, f"{denied}_unit", f"{denied}_currency",
+                                   "value", "observed_value", "unit", "currency", "matched"))
+                    withheld_input = True
                 if isinstance(field, tuple):
                     original_index = field[0]
                     if (original_index, "source_ref") not in rights:
@@ -412,13 +425,14 @@ def project_trial(store, trial, result, *, row_index, gap_index, operation, summ
             if table := value.get("_daily_table"):
                 evidence = {}
                 for field, entry in value["field_evidence"].items():
-                    confirmed = []
+                    confirmed, has_rights = [], False
                     registered = entry.get("registered_field", field)
                     needed = {registered, *(f"{registered}_{key}" for key in ("unit", "currency")
                                             if entry.get(key) is not None)}
                     for member, origin in zip(entry["members"], entry["sources"], strict=True):
                         coordinate = (table, member["day"], member["sequence"], member["ordinal"])
                         rights = access.get(coordinate)
+                        has_rights = has_rights or bool(rights)
                         if rights is not None and needed <= rights:
                             if summary_only:
                                 confirmed.append(True)
@@ -428,16 +442,30 @@ def project_trial(store, trial, result, *, row_index, gap_index, operation, summ
                                 withheld.update(("source_ref", "original"))
                             if not {"available_at", "published_at"}.intersection(rights):
                                 withheld.add("published_at")
+                            if operation == "download":
+                                withheld.update(key for key in ("code", "from_code") if key not in rights)
+                                withheld.update(set(origin) - {"product_id", "field"} - rights
+                                                if not {"code", "date"} <= rights and "source_ref" not in rights
+                                                else ())
                             confirmed.append({key: val for key, val in origin.items() if key not in withheld})
                     if not confirmed:
-                        raise PermissionError
+                        if operation != "download" or not has_rights:
+                            raise PermissionError
+                        hidden.update((field, f"{field}_unit", f"{field}_currency"))
+                        withheld_input = True
+                        continue
                     if not summary_only:
                         evidence[field] = {k: v for k, v in entry.items() if k != "members"} | {"sources": confirmed}
                 calendar = project(value["_workbench_calendar"]) if "_workbench_calendar" in value else None
                 if summary_only:
                     return {"date": value["date"]} if "date" in value else {}
                 projected = {k: v for k, v in value.items() if k not in
-                             ("_daily_table", "field_evidence", "_workbench_calendar")}
+                             ("_daily_table", "field_evidence", "_workbench_calendar") and k not in hidden}
+                if operation == "download" and not any(
+                    source.get("source_ref") == projected.get("source_ref")
+                    for entry in evidence.values() for source in entry["sources"]
+                ):
+                    projected.pop("source_ref", None)
                 if calendar is not None:
                     projected["_workbench_calendar"] = calendar
                 return {**projected, "field_evidence": evidence}
@@ -449,7 +477,13 @@ def project_trial(store, trial, result, *, row_index, gap_index, operation, summ
 
     def item(values, index, field):
         try:
-            return dict(project(values[index]), **{field: index})
+            projected = project(values[index])
+            if operation == "download" and withheld_input:
+                for key in ("value", "unit", "components"):
+                    projected.pop(key, None)
+                if not any(projected.get("inputs", ())):
+                    return None
+            return dict(projected, **{field: index})
         except PermissionError:
             return None
 

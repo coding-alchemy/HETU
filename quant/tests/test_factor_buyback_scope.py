@@ -371,7 +371,7 @@ def test_plan_disclosure_on_factor_page(tmp_path, monkeypatch):
     page.time_input(key="factor_cutoff_buyback_plan").set_value(time(15)).run()
     page.date_input(key="factor_date_buyback_plan").set_value(friday).run()
     assert "未找到可核对的对象" in shown(page)
-    assert not [button for button in page.button if button.key == "factor_compute" and not button.disabled]
+    assert not [button for button in page.button if button.label in ("计算因子", "复算示例") and not button.disabled]
     assert not page.session_state["factor_attempts"]
 
     # 6) 有独立早期身份凭据：显式试算同样不能带出晚间公告；周一旧尝试仍按原截止回看。
@@ -528,7 +528,7 @@ def test_buyback_workbench_reopens_and_exports_only_permitted_progress(tmp_path,
 
     def capture(label, data, *args, **kwargs):
         if label == "下载该项获准证据":
-            downloads.append(json.loads(data))
+            downloads.append(json.loads(data()))
         return download(label, data, *args, **kwargs)
 
     monkeypatch.setattr(factor_page, "compute_factor", track)
@@ -790,7 +790,7 @@ def test_coverage_view_and_download_follow_its_own_member_grant(tmp_path, monkey
 
     def record_download(label, data, *args, **kwargs):
         if label == "下载该项获准证据":
-            attachments.append(data.encode("utf-8"))
+            attachments.append(data())
         return download(label, data, *args, **kwargs)
 
     monkeypatch.setattr(factor_navigation.st, "download_button", record_download)
@@ -812,3 +812,22 @@ def test_coverage_view_and_download_follow_its_own_member_grant(tmp_path, monkey
     assert included["basis"][0]["coordinate"] == "cov-private"
     assert "回购独立覆盖原件".encode() in allowed
     print("附件字节", len(limited), "→", len(allowed), "覆盖成员", proof.snapshot_id, "未证", included["uncovered"])
+
+    config_path = covered.root / "data-products.json"
+    config = json.loads(config_path.read_text())
+    export = config["products"]["factor_input"]["permission"]
+    for fields in (["start", "end"], ["start", "source_ref"]):
+        export["allowed_export_fields"] = fields
+        config_path.write_text(json.dumps(config))
+        page.run()
+        assert json.loads(page.json[0].value)["announcement"]["coverage"] == included
+        payload = attachments[-1]
+        assert "回购原公告".encode() in payload
+        scope = json.loads(payload)["announcement"]["coverage"]
+        if "end" in fields:
+            assert scope["intervals"] == included["intervals"]
+        else:
+            assert scope["intervals"] == [] and scope["basis"] == []
+        for restricted in ("cov-private", "回购独立覆盖原件", str(covered.root), proof.snapshot_id):
+            assert restricted.encode() not in payload
+        print("覆盖附件白名单", fields, scope)

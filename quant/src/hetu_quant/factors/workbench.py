@@ -7,8 +7,9 @@ from datetime import date, datetime
 from hetu_data.models import DailyRef, LibraryRef, SnapshotRef
 
 from .catalog import get_factor
-from .core import FactorRequest, TeachingSource, parameter_identity, require, resolve_request
+from .core import FactorRequest, TeachingSource, close_cutoff, parameter_identity, require, resolve_request
 from .cross_section import component_requests
+from .series import mainland_weekend
 
 
 @dataclass(frozen=True)
@@ -21,17 +22,32 @@ class FrozenTrial:
     trade_date: date
     cutoff: datetime
     parameter_key: str
+    archive_replay: bool = False
 
     @property
     def request(self) -> FactorRequest:
         return FactorRequest(
-            self.factor_id, self.subjects, self.trade_date, self.cutoff, json.loads(self.parameter_key)
+            self.factor_id, self.subjects, self.trade_date, self.cutoff, json.loads(self.parameter_key),
+            archive_replay=self.archive_replay,
         )
+
+    def for_result(self, result):
+        """Recover the effective date for evidence while keeping the submitted request intact."""
+        if getattr(result, "requested_trade_date", None) == self.trade_date:
+            return replace(self, trade_date=result.trade_date, cutoff=result.cutoff)
+        return self
 
 
 def build_trial(source: TeachingSource | SnapshotRef | LibraryRef | DailyRef, request: FactorRequest) -> FrozenTrial:
     definition = get_factor(request.factor_id)
     require(request.cutoff.utcoffset() is not None, "cutoff", "信息截止须带时区")
+    if request.archive_replay:
+        from .archive_inputs import archive_supports
+
+        require(isinstance(source, LibraryRef) and archive_supports(definition),
+                "source", "本次档案复算需要选择固定日线库")
+        require(request.cutoff >= close_cutoff(request.trade_date) or mainland_weekend(request),
+                "cutoff", "复算版本早于观察日收盘")
     subjects = tuple(request.subjects)
     if "配对" in definition.subject_kind:
         require(
@@ -45,6 +61,7 @@ def build_trial(source: TeachingSource | SnapshotRef | LibraryRef | DailyRef, re
             "subjects",
             "请选择适用对象",
         )
+        require(len(set(subjects)) == len(subjects), "subjects", "请先移除重复的规范代码")
     query = resolve_request(definition, request)
     parameters = query.parameters
     if query.factor_id == "robust_cross_section_z" and parameters["component"] == "traded_amount":
@@ -68,4 +85,5 @@ def build_trial(source: TeachingSource | SnapshotRef | LibraryRef | DailyRef, re
         query.trade_date,
         query.cutoff,
         parameter_identity(query.parameters),
+        archive_replay=query.archive_replay,
     )

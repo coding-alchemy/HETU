@@ -2,6 +2,7 @@
 
 import json
 import math
+import sys
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -30,6 +31,8 @@ class FactorRequest:
     trade_date: date
     cutoff: datetime
     parameters: dict[str, object]
+    archive_replay: bool = False
+    use_previous_session: bool = False
 
 
 @dataclass
@@ -46,6 +49,8 @@ class FactorResult:
     gaps: list[dict]
     _access: tuple[dict, ...] = field(default=(), repr=False, compare=False)
     _source_ref: object = field(default=None, repr=False, compare=False)
+    archive_replay: bool = False
+    requested_trade_date: date | None = None
 
 
 class MissingFact(ValueError):
@@ -442,7 +447,73 @@ def parameter_descriptions(definition):
     return descriptions
 
 
+def _daily_window_size(request):
+    if request.factor_id == "traded_amount":
+        return 1 if request.parameters["mode"] == "daily" else request.parameters["window"]
+    params = request.parameters
+    size = max(
+        (
+            value
+            for key, value in params.items()
+            if type(value) is int and ("window" in key or key in ("skip", "lookback", "short", "long"))
+        ),
+        default=1,
+    )
+    if params.get("exposure_benchmark"):
+        size = max(size, params.get("beta_window", 60))
+    if request.factor_id in (
+        "price_momentum",
+        "absolute_momentum",
+        "risk_adjusted_momentum",
+        "relative_strength",
+        "short_reversal",
+        "etf_dual_momentum",
+    ):
+        size = max(size, params["window"] + params.get("skip", 0))
+    count = size + 1
+    if request.factor_id in ("pair_hedge_beta", "pair_cointegration", "pair_half_life"):
+        count = params["window"]
+    elif request.factor_id == "pair_beta_drift":
+        count = 2 * params["window"]
+    elif request.factor_id == "pair_extreme_spread":
+        count = params["window"] + params["lookback"]
+    return count
+
+
+def daily_lookback_days(request):
+    """日库、参数校验使用相同的交易日和自然月预读跨度。"""
+    return max(_daily_window_size(request) * 3, request.parameters.get("months", 0) * 31 + 15)
+
+
+def _check_date_span(request):
+    params, day = request.parameters, request.trade_date
+    if "days" in params:
+        remaining = (date.max - day).days if request.factor_id == "unlock_supply_pressure" else (day - date.min).days
+        require(params["days"] <= remaining, "days", "天数超出可表示的日期范围")
+    windows = [key for key in params if "window" in key or key in ("short", "long", "lookback", "skip")]
+    if windows or params.get("months"):
+        # 档案读取还须为之前的交易日预留一个月，不以当前市场已有历史长度限制用户窗口。
+        available = (day - date.min).days - (31 if request.archive_replay else 0)
+        if daily_lookback_days(request) > available:
+            key = ("months" if params.get("months", 0) * 31 + 15 > available and params.get("months")
+                   else max(windows, key=params.get))
+            raise MissingFact(key, "窗口超出可表示的日期范围，请缩短期间")
+
+
+def validate_parameter_numbers(value, path=""):
+    """在日期、浮点运算和控件取值之前定位嵌套 JSON 中不可表示的数字。"""
+    if isinstance(value, dict):
+        for key, child in value.items():
+            validate_parameter_numbers(child, f"{path}.{key}" if path else key)
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            validate_parameter_numbers(child, f"{path}[{index}]")
+    elif type(value) in (int, float):
+        require(abs(value) <= sys.float_info.max, path, "需要有限数值")
+
+
 def resolve_request(definition, request):
+    validate_parameter_numbers(request.parameters)
     descriptions = parameter_descriptions(definition)
     parameters = {**definition.defaults, **request.parameters}
     factor_id = definition.factor_id
@@ -490,4 +561,6 @@ def resolve_request(definition, request):
         require(parameters["short"] < parameters["long"], "short", "短窗必须小于长窗")
     if "lower" in parameters and "upper" in parameters:
         require(0 <= parameters["lower"] <= parameters["upper"] <= 1, "lower", "分位须在 0 到 1 之间且顺序正确")
-    return replace(request, parameters=parameters)
+    resolved = replace(request, parameters=parameters)
+    _check_date_span(resolved)
+    return resolved

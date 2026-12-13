@@ -49,11 +49,11 @@ def registered_daily_ref(store, identifier):
     raise ValueError("frozen daily reference is absent from the configured research inputs")
 
 
-def local_research_inputs(store, *, selected=None):
+def local_research_inputs(store, *, selected=None, on_unreadable=None):
     from hetu_data.daily_read import pin_daily
     from hetu_data.daily_store import daily_state
 
-    snapshots = [identifier for identifier, _ in store._published_manifests()]
+    snapshots = store.list_snapshot_ids(on_unreadable=on_unreadable or (lambda sid, error: None))
     daily = [daily_id(pin_daily(owner)) for owner in _daily_owners(store) if daily_state(owner)]
     choices = [*dict.fromkeys(daily), *snapshots]
     if selected and selected.startswith("daily-") and selected not in choices:

@@ -1,8 +1,24 @@
 """Window selection shared by formulas that use daily prices."""
 
+from dataclasses import replace
+from datetime import date, datetime
+
 import numpy as np
 
-from .core import MissingFact, check_conflict, event_in_window, money_in_yuan, number, positive, quotation, require
+from .core import (
+    CN,
+    MissingFact,
+    check_conflict,
+    close_cutoff,
+    event_in_window,
+    money_in_yuan,
+    number,
+    positive,
+    price_per_share,
+    quotation,
+    require,
+    yuan_per_stock_share,
+)
 from .sources import (
     calendar_market,
     calendar_records,
@@ -10,6 +26,7 @@ from .sources import (
     daily_row_states,
     known_records,
     open_calendar_days,
+    quote_subject,
 )
 
 _DAILY_FIELD_LABELS = {"close": "收盘价", "close_raw": "收盘价", "open_raw": "开盘价", "amount_cny": "成交额"}
@@ -47,6 +64,62 @@ def _calendar(facts, request, market, calendar_id=None):
 
 def sessions(facts, request, market=None, *, calendar_id=None):
     return sorted(open_calendar_days(_calendar(facts, request, market, calendar_id)))
+
+
+def mainland_weekend(request):
+    return request.trade_date.weekday() >= 5 and all(
+        isinstance(code, str) and calendar_market(code) for code in request.subjects
+    )
+
+
+def effective_session(request, calendars):
+    """Keep unverified weekdays as requested, and resolve a closure to a proven session."""
+    requested = request.trade_date.isoformat()
+    flags = [{row.get("is_trading_day") for row in cal.get(requested, ())} for cal in calendars.values()]
+    weekend = request.trade_date.weekday() >= 5 and None not in calendars
+    # Independent securities can report partial results. A pair or a benchmark needs a common session.
+    paired = request.parameters.get("benchmark") or request.factor_id.startswith("pair_")
+    closed = {False} in flags if paired else all(state == {False} for state in flags)
+    if not calendars or all(state == {True} for state in flags) or not (weekend or closed):
+        return request.trade_date
+    days = set.intersection(*(open_calendar_days(calendar) for calendar in calendars.values()))
+    earlier = (date.fromisoformat(day) for day in days if day < requested)
+    return max((day for day in earlier if close_cutoff(day) <= request.cutoff), default=None)
+
+
+def session_request(request, day):
+    """档案复算固定版本截止，按时点计算保留用户设置的北京时间。"""
+    if day is None or day == request.trade_date:
+        return request
+    cutoff = request.cutoff if request.archive_replay else datetime.combine(
+        day, request.cutoff.astimezone(CN).time(), CN,
+    )
+    return replace(request, trade_date=day, cutoff=cutoff)
+
+
+def _request_calendars(facts, request):
+    codes = request.subjects
+    if benchmark := request.parameters.get("benchmark"):
+        codes = (*codes, benchmark)
+    proxies = facts.records("sector_proxies")
+    markets = {calendar_market(quote_subject(proxies, request, code)) for code in codes}
+    return {market: _calendar(facts, request, market) for market in markets}
+
+
+def preceding_session(facts, request, calendar_history):
+    calendars = _request_calendars(facts, request)
+    recent = effective_session(request, calendars)
+    if recent is None:
+        # A short price prefetch is not the boundary of this publication's calendar.
+        if rows := calendar_history():
+            recent = effective_session(request, {market: calendar_witnesses(rows, market) for market in calendars})
+    require(recent is not None, "calendar", "请求日为非交易日，当前数据版本未查到更早的有据交易日")
+    return recent
+
+
+def require_proven_session(facts, request):
+    for calendar in _request_calendars(facts, request).values():
+        require(str(request.trade_date) in open_calendar_days(calendar), "calendar", "计算日截止前缺可核对的开市依据")
 
 
 def calendar_dependencies(calendar, start, end):
@@ -217,6 +290,8 @@ def yuan_amount(row, field="amount_cny"):
 
 
 def continuous_prices(facts, request, code, rows):
+    if prove := getattr(facts, "archive_continuous", None):
+        return prove(request, code, rows)
     if not rows or all(row.get("close") is not None for row in rows):
         return rows
     left, right = rows[0]["date"], rows[-1]["date"]
@@ -261,12 +336,104 @@ def continuous_prices(facts, request, code, rows):
     return adjusted
 
 
-def prices(records, field="close"):
-    return np.array([positive(number(row, field), field) for row in records], dtype=float)
-
-
 def comparable_close_field(row):
     return "close_raw" if row.get("close_derived_from") == "close_raw" else "close"
+
+
+def comparable_price_field(row, field="close"):
+    if field == "close":
+        return comparable_close_field(row)
+    if row.get("close_derived_from") == "close_raw" and field in ("high", "low") and f"{field}_raw" in row:
+        return f"{field}_raw"
+    return field
+
+
+def comparable_price_scales(rows, values, field="close", *, to_yuan=False):
+    if not rows:
+        return values, None
+    fields = [comparable_price_field(row, field) for row in rows]
+    units = [quotation(row, name, "unit") for row, name in zip(rows, fields, strict=True)]
+    currencies = [quotation(row, name, "currency") for row, name in zip(rows, fields, strict=True)]
+    where = dict(subject=rows[0].get("code"), period=[rows[0]["date"], rows[-1]["date"]], evidence=rows)
+    require(len(set(currencies) - {None}) <= 1, "currency", "可比收盘价缺同币种换算依据", **where)
+    known = set(units) - {None}
+    if len(known) <= 1 and not (to_yuan and known and known <= {"分/股", "分/份"}):
+        return values, None
+    if None not in units and known <= {"点", "指数点", "点位"}:
+        return values, "点"
+    if None not in units and known <= {"元/股", "分/股", "CNY/股"}:
+        normalizer, target = yuan_per_stock_share, "元/股"
+    elif None not in units and known <= {"元/份", "分/份", "CNY/份"}:
+        normalizer, target = price_per_share, "元/份"
+        currencies = [currency or "CNY" for currency in currencies]
+    else:
+        require(False, "unit", "可比收盘价缺同尺度换算依据", **where)
+    normalized = [
+        normalizer(value, currency, unit, **where)
+        for value, currency, unit in zip(values, currencies, units, strict=True)
+    ]
+    return np.asarray(normalized, dtype=float), target
+
+
+def comparable_prices(records, field="close", *, to_yuan=False):
+    raw = np.array([positive(number(row, field), field) for row in records], dtype=float)
+    return comparable_price_scales(records, raw, field=field, to_yuan=to_yuan)
+
+
+def comparable_bar_prices(records, field_windows, *, to_yuan=False):
+    if not records:
+        return {field: np.array([], dtype=float) for field in field_windows}, None
+    flat_rows, flat_values, flat_fields = [], [], []
+    lengths = {}
+    for field, window_slice in field_windows.items():
+        selected = records[window_slice]
+        lengths[field] = len(selected)
+        for row in selected:
+            flat_rows.append(row)
+            flat_values.append(positive(number(row, field), field))
+            flat_fields.append(comparable_price_field(row, field))
+    units = [quotation(row, name, "unit") for row, name in zip(flat_rows, flat_fields, strict=True)]
+    currencies = [quotation(row, name, "currency") for row, name in zip(flat_rows, flat_fields, strict=True)]
+    where = dict(subject=records[0].get("code"), period=[records[0]["date"], records[-1]["date"]], evidence=records)
+    require(len(set(currencies) - {None}) <= 1, "currency", "可比价格缺同币种换算依据", **where)
+    known = set(units) - {None}
+    if to_yuan:
+        require("分/股" not in known or None not in units, "unit", "可比价格缺同尺度换算依据", **where)
+        scaled = np.asarray(
+            [yuan_per_stock_share(v, c, u, **where) for v, c, u in zip(flat_values, currencies, units, strict=True)],
+            dtype=float,
+        )
+        target = "元/股"
+    elif len(known) <= 1:
+        scaled, target = np.asarray(flat_values, dtype=float), None
+    elif None not in units and known <= {"点", "指数点", "点位"}:
+        scaled, target = np.asarray(flat_values, dtype=float), "点"
+    elif None not in units and known <= {"元/股", "分/股", "CNY/股"}:
+        scaled = np.asarray(
+            [yuan_per_stock_share(v, c, u, **where) for v, c, u in zip(flat_values, currencies, units, strict=True)],
+            dtype=float,
+        )
+        target = "元/股"
+    elif None not in units and known <= {"元/份", "分/份", "CNY/份"}:
+        currencies = [c or "CNY" for c in currencies]
+        scaled = np.asarray(
+            [price_per_share(v, c, u, **where) for v, c, u in zip(flat_values, currencies, units, strict=True)],
+            dtype=float,
+        )
+        target = "元/份"
+    else:
+        require(False, "unit", "可比价格缺同尺度换算依据", **where)
+    offset = 0
+    by_field = {}
+    for field, length in lengths.items():
+        by_field[field] = scaled[offset : offset + length]
+        offset += length
+    return by_field, target
+
+
+def prices(records, field="close"):
+    values, _ = comparable_prices(records, field)
+    return values
 
 
 def returns(values):

@@ -9,6 +9,19 @@ class AccessDenied(PermissionError):
     """来源、用途或期间未获准。"""
 
 
+def declared_fields(bounds, keys=("allowed_fields",)):
+    """Intersect declared field scopes. No declaration leaves the scope unbounded."""
+    limits = [
+        set(fields) if isinstance(fields, (tuple, list)) else set()
+        for entry in bounds for key in keys if key in entry
+        for fields in (entry[key],)
+    ]
+    return set.intersection(*limits) if limits else None
+
+
+EXPORT_FIELD_KEYS = ("export_fields", "allowed_export_fields")
+
+
 def check_product_access(
     mode: str, product: Mapping[str, object], grant: Mapping[str, object] | None, *, operation: str
 ) -> None:

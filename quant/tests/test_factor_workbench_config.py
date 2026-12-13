@@ -14,7 +14,7 @@ from hetu_quant.factors.core import MissingFact, parameter_identity
 from hetu_quant.factors.selftest import replay_request
 from hetu_quant.factors.workbench import build_trial
 from hetu_quant.ui import factor_page
-from test_factor_workbench import choose_factor, open_factors, run_trial
+from test_factor_workbench import choose_factor, compute_button, open_factors, run_trial
 
 
 def _select_teaching(page, factor_id):
@@ -48,6 +48,154 @@ def test_configuration_errors_keep_field_path(parameters, field):
     with pytest.raises(MissingFact) as error:
         build_trial(source, replace(query, parameters=parameters))
     assert error.value.field == field
+
+
+def test_invalid_benchmark_can_be_corrected_without_a_selected_source(monkeypatch, tmp_path):
+    page = open_factors(monkeypatch, tmp_path)
+    choose_factor(page, "relative_strength")
+    raw_key = "factor_parameters_relative_strength_默认"
+    benchmark_key = "factor_imported_benchmark_relative_strength"
+    page.text_area(key=raw_key).set_value('{"benchmark":42,"window":3}').run()
+    assert not page.exception
+    errors = [item.value for item in page.error]
+    assert any("benchmark" in message for message in errors)
+    assert compute_button(page).disabled
+    assert json.loads(page.text_area(key=raw_key).value) == {"benchmark": 42, "window": 3}
+    page.text_input(key=benchmark_key).set_value("000300.SH").run()
+    assert not page.exception and not page.session_state["factor_attempts"]
+    restored = json.loads(page.text_area(key=raw_key).value)
+    assert restored == {"benchmark": "000300.SH", "window": 3}
+    page.text_area(key=raw_key).set_value('{"benchmark":[],"window":3}').run()
+    assert not page.exception and any("benchmark" in item.value for item in page.error)
+    page.button(key="factor_reset_relative_strength").click().run()
+    assert not page.exception and not page.session_state["factor_attempts"]
+    assert page.text_input(key=benchmark_key).value == "000300.SH"
+    assert json.loads(page.text_area(key=raw_key).value)["benchmark"] == "000300.SH"
+    print("benchmark=42", errors, "修正", restored, "新增试算 0")
+
+
+@pytest.mark.parametrize("literal", ["1e999", "9" * 500], ids=["float-overflow", "int-overflow"])
+def test_parameter_editor_keeps_unrepresentable_numbers_out_of_widgets(monkeypatch, tmp_path, literal):
+    page = _select_teaching(open_factors(monkeypatch, tmp_path), "up_amount_share")
+    raw_key = "factor_parameters_up_amount_share_默认"
+    raw = '{"window":' + literal + "}"
+    page.text_area(key=raw_key).set_value(raw).run()
+    assert not page.exception and compute_button(page).disabled
+    assert page.text_area(key=raw_key).value == raw
+    errors = [item.value for item in page.error]
+    assert any("参数错误 · window" in message for message in errors)
+    page.text_area(key=raw_key).set_value('{"window":60}').run()
+    assert not page.exception and not compute_button(page).disabled
+    assert not page.session_state["factor_attempts"]
+    print("无法表示的数值", literal[:12], errors, "修正后可提交，新增试算 0")
+
+
+@pytest.mark.parametrize(("factor", "field", "invalid"), [
+    ("up_amount_share", "window", 10**16),
+    ("price_momentum", "months", 10**16),
+    ("price_momentum", "skip", -200),
+])
+def test_unusable_date_parameters_do_not_break_the_form(monkeypatch, tmp_path, factor, field, invalid):
+    from unittest.mock import Mock
+
+    page = _select_teaching(open_factors(monkeypatch, tmp_path), factor)
+    raw_key = f"factor_parameters_{factor}_默认"
+    valid = json.loads(page.text_area(key=raw_key).value)
+    draft = dict(valid, **{field: invalid})
+    if field == "months":
+        draft["skip"] = 0
+    with monkeypatch.context() as guard:
+        preview = Mock(wraps=factor_page.preview_inputs)
+        read = Mock(wraps=factors.read_facts)
+        guard.setattr(factor_page, "preview_inputs", preview)
+        guard.setattr(factors, "read_facts", read)
+        page.text_area(key=raw_key).set_value(json.dumps(draft)).run()
+        assert not page.exception
+        assert compute_button(page).disabled
+        errors = [item.value for item in page.error]
+        assert any(f"参数错误 · {field}" in message for message in errors)
+        assert json.loads(page.text_area(key=raw_key).value) == draft
+        source, _, query = example_query(factor, params=draft)
+        result = compute_factor(None, source, query)
+        assert not result.rows and [gap["field"] for gap in result.gaps] == [field]
+        preview.assert_not_called()
+        read.assert_not_called()
+    if field == "window":
+        page.number_input(key=f"factor_param_{factor}_{field}").set_value(valid[field]).run()
+    else:
+        page.text_area(key=raw_key).set_value(json.dumps(valid)).run()
+    assert not page.exception and not compute_button(page).disabled
+    assert json.loads(page.text_area(key=raw_key).value) == valid
+    assert not page.session_state["factor_attempts"]
+    print(factor, draft, errors, "修正后可提交", valid, "新增试算 0")
+
+
+def test_canonical_duplicate_is_blocked_in_both_replay_modes(monkeypatch, tmp_path):
+    from factor_cases import WORKBENCH_CODE, WORKBENCH_NAME, _workbench_library, _workbench_local_store
+
+    store, snapshot, _, _ = _workbench_local_store(tmp_path / "sources")
+    source = _workbench_library(store, snapshot)
+    page = open_factors(monkeypatch, tmp_path)
+    monkeypatch.setenv("HETU_DATA_ROOT", str(store.root))
+    choose_factor(page, "traded_amount")
+    page.selectbox(key="factor_source_traded_amount").set_value(source.library_id).run()
+    day = date(2024, 1, 26)
+    page.date_input(key="factor_date_traded_amount").set_value(day).run()
+    key = "factor_subjects_traded_amount"
+    for replay, alias in ((False, WORKBENCH_CODE), (True, WORKBENCH_CODE), (True, WORKBENCH_NAME)):
+        page.toggle(key="factor_archive_toggle_traded_amount").set_value(replay)
+        page.text_input(key=key).set_value(f"{WORKBENCH_CODE} {alias}").run()
+        assert not page.exception and compute_button(page).disabled
+        message = next(item.value for item in page.caption if "重复的规范代码" in item.value)
+        assert WORKBENCH_CODE in message
+        print("档案复算", replay, "输入", page.text_input(key=key).value, message, "新增试算 0")
+    page.text_input(key=key).set_value(WORKBENCH_NAME).run()
+    assert not page.session_state["factor_attempts"]
+    run_trial(page)
+    attempt, = page.session_state["factor_attempts"].values()
+    assert attempt.trial.subjects == (WORKBENCH_CODE,)
+    assert [row["value"] for row in attempt.result.rows] == [1_000_000]
+    print("去重后冻结", attempt.trial.subjects, "读数", attempt.result.rows[0]["value"])
+    with pytest.raises(MissingFact, match="重复"):
+        build_trial(source, replace(attempt.trial.request, subjects=(WORKBENCH_CODE,) * 2))
+
+
+def test_switch_source_rechecks_and_keeps_explicit_benchmark(monkeypatch, tmp_path):
+    from factor_cases import WORKBENCH_CODE, WORKBENCH_OTHER, _workbench_library, _workbench_local_store
+
+    store, snapshot, _, no_benchmark = _workbench_local_store(tmp_path / "sources")
+    source = _workbench_library(store, snapshot)
+    page = open_factors(monkeypatch, tmp_path)
+    monkeypatch.setenv("HETU_DATA_ROOT", str(store.root))
+    choose_factor(page, "relative_strength")
+    source_key = "factor_source_relative_strength"
+    role_key = "factor_imported_benchmark_relative_strength"
+    page.selectbox(key=source_key).set_value(snapshot.snapshot_id).run()
+    page.date_input(key="factor_date_relative_strength").set_value(date(2024, 1, 29))
+    page.text_input(key="factor_subjects_relative_strength").set_value(WORKBENCH_CODE)
+    page.text_input(key=role_key).set_value(WORKBENCH_OTHER).run()
+    assert not compute_button(page).disabled
+    raw_key = "factor_parameters_relative_strength_默认"
+    invalid = '{"benchmark":1e999,"window":1}'
+    page.text_area(key=raw_key).set_value(invalid).run()
+    assert not page.exception and compute_button(page).disabled
+    assert page.text_area(key=raw_key).value == invalid
+    assert any("benchmark" in item.value for item in page.error)
+    page.button(key="factor_reset_relative_strength").click().run()
+    for library, allowed in ((source, True), (no_benchmark, False), (source, True)):
+        page.selectbox(key=source_key).set_value(library.library_id).run()
+        assert not page.exception and not page.session_state["factor_attempts"]
+        assert page.text_input(key=role_key).value == WORKBENCH_OTHER
+        assert json.loads(page.text_area(key=raw_key).value)["benchmark"] == WORKBENCH_OTHER
+        assert compute_button(page).disabled is not allowed
+        captions = [item.value for item in page.caption if "基准" in item.value]
+        assert any((WORKBENCH_OTHER if allowed else "基准未找到") in caption for caption in captions)
+        print(library.library_id, page.text_input(key=role_key).value, captions, "可提交", allowed, "新增试算 0")
+    run_trial(page)
+    attempt, = page.session_state["factor_attempts"].values()
+    assert attempt.trial.source == source
+    assert attempt.trial.request.parameters["benchmark"] == WORKBENCH_OTHER
+    print("显式试算冻结", attempt.trial.source, attempt.trial.request.parameters)
 
 
 def test_registered_presets_can_be_frozen():
@@ -165,7 +313,7 @@ def test_purpose_granted_source_can_run_to_discover_absent_tables(monkeypatch, t
     visible_checks = [item.value for item in page.markdown if "缺输入" in item.value]
     assert any("net_profit_ex" in check for check in visible_checks)
     assert any("market_cap_cny" in check for check in visible_checks)
-    assert not page.button(key="factor_compute").disabled
+    assert not compute_button(page).disabled
     run_trial(page)
     attempt = next(iter(page.session_state["factor_attempts"].values()))
     assert calls == [attempt.trial] and attempt.result is not None
@@ -179,7 +327,7 @@ def test_purpose_granted_source_can_run_to_discover_absent_tables(monkeypatch, t
     policy["products"]["allowed_daily"]["permission"]["allowed_uses"] = ["daily_archive"]
     policy_path.write_text(json.dumps(policy))
     page.run()
-    assert page.button(key="factor_compute").disabled
+    assert compute_button(page).disabled
     assert len(calls) == len(page.session_state["factor_attempts"]) == 1
     assert not reads
     print(
@@ -250,7 +398,7 @@ def test_formula_parameter_rejected_before_preview_or_compute(monkeypatch, tmp_p
         page.text_area(key=raw_key).set_value(json.dumps(dict(parameters, **{field: invalid}))).run()
     assert not page.exception
     assert any(f"参数错误 · {field}" in error.value for error in page.error)
-    assert all(button.disabled for button in page.button if button.key == "factor_compute")
+    assert all(button.disabled for button in page.button if button.label in ("计算因子", "复算示例"))
     assert not previews and not runs and not page.session_state["factor_attempts"]
     print(factor, entry, [error.value for error in page.error], "preview/compute/attempt counts", 0, 0, 0)
     if entry == "json":
@@ -273,7 +421,7 @@ def test_formula_parameter_rejected_before_preview_or_compute(monkeypatch, tmp_p
             assert float(epsilon.proto.format % epsilon.value) == parameters[field]
             print("displayed epsilon", epsilon.proto.format % epsilon.value)
         assert not runs and not page.session_state["factor_attempts"]
-        assert not page.button(key="factor_compute").disabled
+        assert not compute_button(page).disabled
         run_trial(page)
         attempt, = page.session_state["factor_attempts"].values()
         assert runs == [attempt.trial] and attempt.result is not None
@@ -302,7 +450,7 @@ def test_invalid_component_parameter_is_reported_before_loading_facts(monkeypatc
     raw_key = f"factor_parameters_{factor}_默认"
     page.text_area(key=raw_key).set_value(json.dumps(configuration)).run()
     assert any(f"参数错误 · {field}" in error.value for error in page.error)
-    assert all(button.disabled for button in page.button if button.key == "factor_compute")
+    assert all(button.disabled for button in page.button if button.label in ("计算因子", "复算示例"))
     assert not page.session_state["factor_attempts"]
 
     def unexpected_fact_read(*args, **kwargs):
@@ -371,7 +519,7 @@ def test_followup_constraints_stop_trials_before_data_reads(monkeypatch, tmp_pat
 
     assert not page.exception
     errors = [error.value for error in page.error]
-    enabled = any(not button.disabled for button in page.button if button.key == "factor_compute")
+    enabled = any(not button.disabled for button in page.button if button.label in ("计算因子", "复算示例"))
     attempts = page.session_state["factor_attempts"]
     print(factor, field, entry, errors, "submit enabled", enabled,
           "preview/read/compute/attempt", len(previews), len(reads), len(runs), len(attempts))
@@ -395,7 +543,7 @@ def test_followup_constraints_stop_trials_before_data_reads(monkeypatch, tmp_pat
         page.text_area(key=raw_key).set_value(json.dumps(valid)).run()
     assert json.loads(page.text_area(key=raw_key).value) == valid
     assert not reads and not runs and not page.session_state["factor_attempts"]
-    assert not page.button(key="factor_compute").disabled
+    assert not compute_button(page).disabled
     run_trial(page)
     attempt, = page.session_state["factor_attempts"].values()
     assert runs == [attempt.trial] and reads == [attempt.trial.request]
@@ -430,7 +578,7 @@ def test_research_preset_keeps_bound_roles(monkeypatch, tmp_path):
 
     page.selectbox(key="factor_source_relative_strength").set_value(ref.library_id).run()
     page.text_input(key="factor_subjects_relative_strength").set_value("A.SH").run()
-    assert page.button(key="factor_compute").disabled
+    assert compute_button(page).disabled
     page.text_input(key="factor_imported_benchmark_relative_strength").set_value("000300.SH").run()
     for preset in ("3自然月", "默认"):
         page.selectbox(key="factor_preset_relative_strength").set_value(preset).run()
@@ -478,7 +626,7 @@ def test_research_preset_keeps_bound_roles(monkeypatch, tmp_path):
     page.selectbox(key="factor_source_holder_type").set_value(event_ref.snapshot_id).run()
     page.text_input(key="factor_subjects_holder_type").set_value("A.SH").run()
     assert not json.loads(page.text_area(key="factor_parameters_holder_type_默认").value).get("event_id")
-    assert not page.button(key="factor_compute").disabled
+    assert not compute_button(page).disabled
     assert not page.session_state["factor_attempts"]
 
     # 不可编辑的教学默认值继续供样例与原收据使用。
@@ -524,7 +672,7 @@ def test_weighted_factor_score_default_components_need_no_benchmark(monkeypatch,
     raw = json.loads(page.text_area(key=f"factor_parameters_{factor}_默认").value)
     assert raw["group"] == ""
     page.text_input(key=f"factor_param_{factor}_group").set_value("POOL").run()
-    assert not page.button(key="factor_compute").disabled
+    assert not compute_button(page).disabled
     assert not page.session_state["factor_attempts"]
 
     prefix = f"factor_param_{factor}_components"
@@ -549,7 +697,7 @@ def test_weighted_factor_score_default_components_need_no_benchmark(monkeypatch,
     raw["components"]["price_momentum"]["parameters"]["window"] = 2
     raw["components"]["price_momentum"]["weight"] = .5
     assert json.loads(page.text_area(key=raw_key).value) == raw
-    assert not page.button(key="factor_compute").disabled, [item.value for item in page.error]
+    assert not compute_button(page).disabled, [item.value for item in page.error]
     advanced = next(item for item in page.expander if item.label == "高级参数 · 查看有效配置")
     effective = json.loads(advanced.code[0].value)["components"]
     assert effective == raw["components"]

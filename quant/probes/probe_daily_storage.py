@@ -203,7 +203,7 @@ def measure_workbench(data_root, task_root, codes, observation, count, expected)
         page.selectbox(key="factor_param_traded_amount_mode").set_value("mean").run()
         page.number_input(key="factor_param_traded_amount_window").set_value(count).run()
         stamp = perf_counter()
-        page.button(key="factor_compute").click().run()
+        next(button for button in page.button if button.label == "计算因子").click().run()
         runs = page.session_state["factor_runs"]
         if runs.future is not None:
             runs.future.result(timeout=600)

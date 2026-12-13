@@ -2,23 +2,30 @@
 
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
+from functools import cache
 
 import duckdb
 import pandas as pd
 
-from .archive import _BAR_FIELDS, ARCHIVE_COLUMNS, _archive_calendar_flags, _archive_query_details, _uses_sz_calendar
+from .archive import (
+    _BAR_FIELDS,
+    ARCHIVE_COLUMNS,
+    _archive_query_details,
+    _calendar_product_markets,
+    _market_calendar_flags,
+)
 from .library import (
     _product_read_scope,
     _select_revisions,
     archive_source_policy,
-    load_library,
+    library_metadata,
     query_library,
     read_scoped_product,
     revision_replacements,
     selected_snapshot_assets,
 )
 from .models import DailyRef, LibraryRef, SnapshotRef
-from .store import TABLE_SCHEMAS, query_column
+from .store import CN, TABLE_SCHEMAS, _resolved_directory, dependencies_current, query_column, track_file_dependencies
 
 
 @dataclass(frozen=True)
@@ -35,6 +42,8 @@ class BrowseSelection:
     sort: str = ""
     descending: bool = False
     product_id: str = ""
+    cutoff: datetime | None = None
+    archive_replay: bool = False
 
 
 @dataclass(frozen=True)
@@ -98,18 +107,28 @@ def separate_grant_day(table, axis):
     return None
 
 
+def calendar_product_applies(product, market):
+    """市场明确时，保留通用日历和声明适用于该市场的日历。"""
+    markets = (fixed,) if (fixed := product.get("fixed_market")) else product.get("markets")
+    return not market or not markets or market in markets
+
+
 def _authorized_scopes(store, selection, scopes, table, *, revision_assets=()):
     available = {
         (scope["root"], scope["snapshot_id"], scope["product_id"]): scope
         for scope in scopes
         if scope["allowed"] and scope["table"] == table
     }
-    for owner, ref, manifest in selected_snapshot_assets(store, selection.source, table):
+    window = (selection.start, selection.end) if selection.table == "calendar" else None
+    for owner, ref, manifest in selected_snapshot_assets(
+        store, selection.source, table, calendar_window=window, for_scope=True,
+        members={(root, snapshot) for root, snapshot, _ in available},
+    ):
         products = {entry["product_id"] for entry in manifest["table_files"] if entry["table"] == table}
         for product in sorted(products):
             if selection.product_id and table == selection.table and product != selection.product_id:
                 continue
-            key = str(owner.root.resolve()), ref.snapshot_id, product
+            key = str(_resolved_directory(owner.root)), ref.snapshot_id, product
             if (scope := available.get(key)) is None:
                 continue
             subjects = tuple(
@@ -125,6 +144,14 @@ def _authorized_scopes(store, selection, scopes, table, *, revision_assets=()):
                 # A registered replacement still controls version selection when it cannot be displayed.
                 if key not in revision_assets:
                     continue
+            if "_calendar_files" in manifest:
+                # Ordinary browsing used to verify even out-of-period range partitions.
+                # Keep those checks, but never return files or data from the directory.
+                base = owner._snapshot_dir(ref.snapshot_id).resolve()
+                for row in manifest["_calendar_files"]:
+                    if row["product_id"] == product and row["partition"].startswith("range="):
+                        owner._verify_partition(base, manifest["mode"], row)
+                continue
             if table == "knowledge_evidence" or separate_grant_day(table, selection.axis):
                 yield owner, ref, product, subjects, selection.start, selection.end
             else:
@@ -143,13 +170,12 @@ def _coverage(codes, start, end, observed, calendar, gaps):
     actual = len(observed)
     if not codes:
         return dict(actual=actual, denominator=None, reason="对象范围未证")
-    general, shenzhen = _archive_calendar_flags(calendar, sourced_only=True)
+    by_market = {
+        market: _market_calendar_flags(calendar, market, sourced_only=True)
+        for market in {code.rsplit(".", 1)[-1] for code in codes}
+    }
     days = [(start + timedelta(days=i)).isoformat() for i in range((end - start).days + 1)]
-    def applicable(code, day):
-        exchange = shenzhen.get(day, set()) if code.endswith(".SZ") else set()
-        return exchange if _uses_sz_calendar(code.rsplit(".", 1)[-1], exchange) else general.get(day)
-
-    flags = {(code, day): applicable(code, day) for code in codes for day in days}
+    flags = {(code, day): by_market.get(code.rsplit(".", 1)[-1], {}).get(day) for code in codes for day in days}
     if any(value not in ({True}, {False}) for value in flags.values()):
         return dict(actual=actual, denominator=None, reason="交易日历缺失或冲突")
     if any(gap["reason"] in ("conflicting_trade_evidence", "calendar_unknown") for gap in gaps):
@@ -222,9 +248,10 @@ def _bar_page_sql(
     policy = archive_source_policy(manifest) if manifest else None
     needs_full_row = not latest_only or policy or "source_ref" in selection.columns
     statements, args = [], []
+    included = set()
     restricted = False
     for order, (owner, ref, product, subjects, left, right) in enumerate(authorized):
-        allowed = fields_by_product[(str(owner.root.resolve()), ref.snapshot_id, "daily_bars", product)]
+        allowed = fields_by_product[(str(_resolved_directory(owner.root)), ref.snapshot_id, "daily_bars", product)]
         displayable = _can_display(selection, allowed)
         checked = set(archive_fields) & allowed if displayable else set()
         if not needs_full_row:
@@ -239,6 +266,7 @@ def _bar_page_sql(
         )
         paths = owner._range_files(ref, "daily_bars", codes=subjects, start=left, end=right, product_id=product)
         if paths and subjects and left <= right:
+            included.add(ref.snapshot_id)
             statements.append(
                 f"SELECT {projection}, ? AS source_root, ? AS snapshot_id, ? AS asset_order, ? AS visible_fields "
                 "FROM read_parquet(?, union_by_name=true) WHERE product_id = ? "
@@ -246,7 +274,7 @@ def _bar_page_sql(
             )
             args.extend(
                 [
-                    str(owner.root.resolve()),
+                    str(_resolved_directory(owner.root)),
                     ref.snapshot_id,
                     order,
                     sorted(checked),
@@ -263,27 +291,39 @@ def _bar_page_sql(
     calendar_rules = (manifest or {}).get("revision_selections", ())
     calendar_replacements = revision_replacements(calendar_rules, "calendar")
 
+    @cache  # Coverage and gap detection consume the same verified calendar within this query.
     def read(table, fields, product_id=None, *, subjects=None):
         frames = []
         for owner, ref, pid, bounded, left, right in auxiliary[table]:
             if left > right or (product_id is not None and product_id != pid):
                 continue
-            root = str(owner.root.resolve())
+            root = str(_resolved_directory(owner.root))
             allowed = fields_by_product[root, ref.snapshot_id, table, pid]
             permitted = set(fields) - {"product_id", "source_ref"} <= allowed
             if not permitted and not (table == "calendar" and (root, ref.snapshot_id, pid) in calendar_replacements):
                 continue
             codes = bounded if subjects is None else tuple(code for code in bounded if code in subjects)
-            frames.append(read_scoped_product(
+            frame = read_scoped_product(
                 owner, ref, table, codes=codes, start=left, end=right,
                 columns=fields if permitted else ("date", "product_id"), product_id=pid,
-            ).assign(source_root=root, snapshot_id=ref.snapshot_id, _permitted=permitted))
+            )
+            if not frame.empty:
+                extra_cols = {}
+                if table == "calendar":
+                    markets = _calendar_product_markets(owner, pid)
+                    extra_cols["_calendar_product_markets"] = [markets] * len(frame)
+                frames.append(frame.assign(
+                    source_root=root, snapshot_id=ref.snapshot_id, _permitted=permitted, **extra_cols,
+                ))
         if not frames:
             return pd.DataFrame(columns=fields)
         merged = pd.concat(frames, ignore_index=True)
         if table == "calendar" and manifest is not None:
             merged = _select_revisions(merged, table, calendar_rules)
-        return merged.loc[merged["_permitted"]].reindex(columns=fields)
+        keep_cols = list(fields) + (
+            ["_calendar_product_markets"] if table == "calendar" and "_calendar_product_markets" in merged else []
+        )
+        return merged.loc[merged["_permitted"]].reindex(columns=keep_cols)
 
     source_exit_rule = bool(policy and policy.get("tushare_delist_date_exclusive") is True)
     if not statements:
@@ -297,7 +337,7 @@ def _bar_page_sql(
             read, summary, codes, selection.start, selection.end, tushare_delist_date_exclusive=source_exit_rule,
         )
         records = tuple(gaps.to_dict("records"))
-        calendar = read("calendar", ("date", "is_trading_day", "source_ref", "product_id"))
+        calendar = read("calendar", ("date", "is_trading_day", "source_ref", "product_id"), None, subjects=None)
         return (
             pd.DataFrame(columns=columns),
             0,
@@ -317,7 +357,7 @@ def _bar_page_sql(
             db.execute("DELETE FROM bars WHERE len(visible_fields) = 0")
         if manifest is not None:
             for asset in manifest["asset_snapshots"]:
-                if asset.get("original_root"):
+                if asset.get("original_root") and asset["snapshot_id"] in included:
                     db.execute(
                         "UPDATE bars SET source_root = ? WHERE source_root = ? AND snapshot_id = ?",
                         [asset["original_root"], asset["root"], asset["snapshot_id"]],
@@ -388,7 +428,7 @@ def _bar_page_sql(
                     *((table, entries, auxiliary_products[table]) for table, entries in auxiliary.items()),
                 ):
                     for owner, ref, product, subjects, left, right in entries:
-                        key = (str(owner.root.resolve()), ref.snapshot_id)
+                        key = (str(_resolved_directory(owner.root)), ref.snapshot_id)
                         target.setdefault(key, []).append(product)
                         limits[(*key, table, product)] = subjects, left, right
                 start, end = selection.start, selection.end
@@ -513,7 +553,7 @@ def _bar_page_sql(
     if special:
         # Use the existing archive decisions only on their identified object-days.
         records = (*_gap_days(records, special, keep=False), *_gap_days(adjudicated_gaps, special, keep=True))
-    calendar = read("calendar", ("date", "is_trading_day", "source_ref", "product_id"))
+    calendar = read("calendar", ("date", "is_trading_day", "source_ref", "product_id"), None, subjects=None)
     observed = set(summary[["code", "date"]].itertuples(index=False, name=None))
     coverage = _coverage(codes, selection.start, selection.end, observed, calendar, records)
     coverage["latest"] = summary.loc[summary["_has_selected_value"]].groupby("code")["date"].max().to_dict()
@@ -620,7 +660,7 @@ def _scoped_bar_page(store, selection, scopes, manifest, page, page_size, **opti
 
 
 def _bars(store, selection, scopes, page, page_size, *, describe_amounts=None, range_cache=None):
-    manifest = load_library(store, selection.source) if isinstance(selection.source, LibraryRef) else None
+    manifest = library_metadata(store, selection.source) if isinstance(selection.source, LibraryRef) else None
     rows, count, gaps, coverage = _scoped_bar_page(
         store, selection, scopes, manifest, page, page_size, describe_amounts=describe_amounts,
     )
@@ -666,7 +706,8 @@ def _registered_rows(store, selection, scopes, page, page_size, registration_sco
     axis = selection.axis or next(iter(_axes(table)), "")
     sort = selection.sort or axis or next(iter(selection.columns))
     clock = next((key for key in ("date", "ex_date") if key in columns), None)
-    manifest = load_library(store, selection.source) if clock and isinstance(selection.source, LibraryRef) else {}
+    manifest = (library_metadata(store, selection.source, table=table)
+                if clock and isinstance(selection.source, LibraryRef) else {})
     revisions = [rule for rule in manifest.get("revision_selections", ()) if rule["table"] == table]
     statements, args = [], []
     eligible_registrations, gaps = {}, []
@@ -691,14 +732,18 @@ def _registered_rows(store, selection, scopes, page, page_size, registration_sco
         THEN NULLIF(split_part(record_key, '|', 1), '') END"""
     if table == "knowledge_evidence":
         projection = tuple(dict.fromkeys((*projection, "table_name", "record_key")))
+    public_clock = next((field for field in ("published_at", "available_at", "observed_at") if field in columns), None)
     fields_by_product = {
         (scope["root"], scope["snapshot_id"], scope["product_id"]): scope["fields"]
         for scope in scopes if scope["table"] == table
     }
     authorized = _authorized_scopes(store, selection, scopes, table, revision_assets=_revision_assets(revisions))
     for owner, ref, product, subjects, left, right in authorized:
-        permitted = fields_by_product[(str(owner.root.resolve()), ref.snapshot_id, product)]
-        paid = owner.product(product).get("fee_class") == "paid"
+        permitted = fields_by_product[(str(_resolved_directory(owner.root)), ref.snapshot_id, product)]
+        product_config = owner.product(product)
+        if table == "calendar" and not calendar_product_applies(product_config, selection.market):
+            continue
+        paid = product_config.get("fee_class") == "paid"
         registration_readable = {"table_name", "record_key"}.issubset(permitted)
         if (
             table == "knowledge_evidence" and (paid or selection.subjects or selection.market)
@@ -732,7 +777,17 @@ def _registered_rows(store, selection, scopes, page, page_size, registration_sco
         if not paths:
             continue
         filters = ["product_id = ?"]
-        params = [str(owner.root.resolve()), ref.snapshot_id, paths, product]
+        params = [str(_resolved_directory(owner.root)), ref.snapshot_id, paths, product]
+        if selection.cutoff is not None:
+            if public_clock is None:
+                gaps.append(dict(product=product, reason="无法核对该资料在本次信息截止前是否可知"))
+                continue
+            stamp = f'CAST("{public_clock}" AS VARCHAR)'
+            filters.extend((
+                f"regexp_matches({stamp}, '(Z|[+-][0-9]{{2}}:?[0-9]{{2}})$')",
+                f"TRY_CAST({stamp} AS TIMESTAMPTZ) <= ?",
+            ))
+            params.append(selection.cutoff)
         if has_codes and subjects:
             filters.append('"code" IN (SELECT unnest(?))')
             params.append(list(subjects))
@@ -889,7 +944,8 @@ def _product_range(store, selection, scopes, axis, manifest, range_cache, regist
     entire_product = replace(
         selection, start=date.min, end=date.max, axis=axis, columns=(axis,), sort="", descending=False,
     )
-    key = entire_product, expanded, manifest
+    # Keep the member locks and revision policy, not the full partition index, in session state.
+    key = entire_product, expanded, {k: v for k, v in (manifest or {}).items() if k != "table_files"}
     # Free registration ranges depend only on the fixed publication and effective scopes.
     # Paid ranges additionally depend on live verification of each original.
     if selection.table == "knowledge_evidence" and registration_scope is not None and any(
@@ -897,18 +953,77 @@ def _product_range(store, selection, scopes, axis, manifest, range_cache, regist
         for owner, _, product, _, _, _ in _authorized_scopes(store, entire_product, expanded, selection.table)
     ):
         range_cache = None
-    if range_cache is not None and range_cache.get("key") == key:
+    if (range_cache is not None and range_cache.get("key") == key
+            and dependencies_current(range_cache.get("files", {}))):
         return range_cache["bounds"]
-    if selection.table == "daily_bars":
-        _, _, _, available = _scoped_bar_page(
-            store, entire_product, expanded, manifest, 1, 1, latest_only=True, product_boundaries=True,
-        )
-        bounds = available.get("product_range", (None, None))
-    else:
-        bounds = _registered_rows(store, entire_product, expanded, 1, 1, registration_scope, range_only=True)
+    with track_file_dependencies() as files:
+        if selection.table == "daily_bars":
+            _, _, _, available = _scoped_bar_page(
+                store, entire_product, expanded, manifest, 1, 1, latest_only=True, product_boundaries=True,
+            )
+            bounds = available.get("product_range", (None, None))
+        else:
+            bounds = _registered_rows(store, entire_product, expanded, 1, 1, registration_scope, range_only=True)
     if range_cache is not None:
-        range_cache.update(key=key, bounds=bounds)
+        range_cache.update(key=key, bounds=bounds, files=files)
     return bounds
+
+
+def _evidence_page(selection, scopes, page, page_size, rows):
+    """Page only the records whose field evidence was known at the trial's cutoff."""
+    allowed = {
+        (entry["root"], entry["snapshot_id"], entry["product_id"]): set(entry["fields"])
+        for entry in scopes if entry["table"] == selection.table and entry["allowed"]
+    }
+    columns = tuple(TABLE_SCHEMAS[selection.table]["columns"])
+    show_amount = selection.table == "daily_bars" and "amount_cny" in selection.columns
+    extra = ("成交额币种", "成交额单位") if show_amount else ()
+    records, gaps = [], []
+    latest = {}
+    requested = set(selection.columns) - {"code", "date", "product_id", "source_ref"}
+    for item in rows:
+        origin = item["source_root"], item["snapshot_id"], item["product_id"]
+        fields = allowed.get(origin, set())
+        ref_origin = item.get("source_ref_origin") if isinstance(item.get("source_ref_origin"), dict) else None
+        effective_fields = fields | ({"source_ref"} if ref_origin is not None else set())
+        if (
+            not _can_display(selection, effective_fields)
+            or (selection.product_id and item["product_id"] != selection.product_id)
+        ):
+            continue
+        if "code" in item and selection.market and item["code"].rsplit(".", 1)[-1] != selection.market:
+            continue
+        conflicts = set(item.get("_conflicts") or ())
+        record = {key: item.get(key) if key in effective_fields and key not in conflicts else None for key in columns}
+        record.update(source_root=origin[0], snapshot_id=origin[1], product_id=origin[2])
+        if ref_origin is not None and "source_ref" not in conflicts:
+            record["source_ref"] = ref_origin["source_ref"]
+            record["source_ref_origin"] = ref_origin
+        if pd.notna(record.get("amount_cny")):
+            record.update({key: item.get(key) for key in extra})
+        values = requested.intersection(effective_fields)
+        known = {key for key in values if pd.notna(record[key])}
+        if record.get("code") and record.get("date") and (not requested or known):
+            code = record["code"]
+            latest[code] = max(latest.get(code, ""), record["date"])
+        if conflicts & values:
+            gaps.append(dict(reason="截至试算时点原件存在冲突", fields=sorted(conflicts & values),
+                             code=record.get("code"), date=record.get("date")))
+        if missing := values - known - conflicts:
+            gaps.append(dict(reason="截至试算时点缺少可核对的值", fields=sorted(missing),
+                             code=record.get("code"), date=record.get("date")))
+        records.append(record)
+    frame_cols = [*columns, "source_root", "snapshot_id", *extra]
+    if any("source_ref_origin" in rec for rec in records):
+        frame_cols.append("source_ref_origin")
+    frame = pd.DataFrame(records, columns=frame_cols)
+    if selection.sort:
+        frame = frame.sort_values(selection.sort, ascending=not selection.descending, kind="stable")
+    count = len(frame)
+    coverage = dict(actual=count, denominator=None, reason="仅列截止前可核对的记录", latest=latest)
+    for field in ("date", "code"):
+        coverage[f"{field}_field_restricted"] = any(field not in fields for fields in allowed.values())
+    return frame.iloc[(page - 1) * page_size:page * page_size], count, tuple(gaps), coverage
 
 
 def _browse_daily(store, selection, page, page_size):
@@ -926,8 +1041,11 @@ def _browse_daily(store, selection, page, page_size):
             "start": selection.start, "end": selection.end, "actual": 0, "denominator": None,
             "count": 0, "latest": {}, "reason": "不含所选市场的对象",
         })
-    options = dict(codes=codes, start=selection.start, end=selection.end, columns=fields, purpose=purpose,
-                   axis=selection.axis or None, product_id=selection.product_id or None)
+    # 日历按市场和日期登记，证券代码用于定位市场而不参与过滤日历记录。
+    options = dict(codes=() if table == "calendar" else codes, start=selection.start,
+                   end=selection.end, columns=fields, purpose=purpose,
+                   axis=selection.axis or None, product_id=selection.product_id or None,
+                   as_of=selection.cutoff)
     if table == "calendar" and selection.market:
         options["calendar_market"] = selection.market
     if selection.sort:
@@ -943,19 +1061,79 @@ def _browse_daily(store, selection, page, page_size):
     if table == "daily_bars":
         session_counts, gaps = daily_quote_coverage(
             store, selection.source, codes, selection.start, selection.end, result, purpose=purpose,
+            as_of=selection.cutoff,
         )
         coverage.update(session_counts, denominator=session_counts["expected"])
         coverage["reason"] = "交易日历或覆盖坐标待证" if session_counts["expected"] is None else ""
     if table in ("daily_bars", "index_bars"):
-        history = read_daily_facts(
-            store, selection.source, table, **dict(options, start=date.min, axis="date",
-                                                  required_fields=()),
-        )["rows"]
         valid = [field for field in selection.columns if field not in ("date", "code", "source_ref", "product_id")]
-        if valid:
-            history = history.loc[history[valid].notna().any(axis=1)]
-        history = history.dropna(subset=["date", "code"])
-        coverage["latest"] = history.groupby("code")["date"].max().to_dict()
+        latest_day = selection.end
+        if selection.cutoff is not None:
+            latest_day = min(latest_day, selection.cutoff.astimezone(CN).date())
+
+        def latest_by_code(frame):
+            if frame.empty or not {"code", "date"} <= set(frame):
+                return {}
+            frame = frame.dropna(subset=["date", "code"])
+            frame = frame.loc[frame["date"].le(latest_day.isoformat())]
+            if valid:
+                present = [field for field in valid if field in frame]
+                frame = frame.loc[frame[present].notna().any(axis=1)] if present else frame.iloc[0:0]
+            return frame.groupby("code")["date"].max().to_dict()
+
+        # An explicitly sorted result can omit a newer quote whose sort field is restricted.
+        latest = {}
+        sort_independent_lookup = selection.sort and selection.sort not in ("code", "date")
+        if not sort_independent_lookup:
+            latest.update(latest_by_code(rows))
+        else:
+            verified = latest_by_code(rows)
+            latest.update({code: day for code, day in verified.items() if day == latest_day.isoformat()})
+        unresolved = [code for code in codes if code not in latest] if codes else []
+        if unresolved or not codes:
+            from contextlib import closing
+
+            from hetu_data.daily_store import _connect
+
+            with closing(_connect(store, readonly=True)) as cat:
+                earlier_days = [
+                    row["day"]
+                    for row in cat.execute(
+                        "SELECT day FROM daily_days WHERE first_sequence <= ? AND day <= ? "
+                        + ("" if sort_independent_lookup else "AND day < ? ")
+                        + " ORDER BY day DESC",
+                        (selection.source.sequence, str(latest_day))
+                        + (() if sort_independent_lookup else (str(selection.start),)),
+                    )
+                ]
+            cursor = 0
+            chunk_sizes = (1, 7, 30, 120, 365)
+            step = 0
+            while cursor < len(earlier_days) and (unresolved or not codes):
+                size = chunk_sizes[min(step, len(chunk_sizes) - 1)]
+                step += 1
+                batch = earlier_days[cursor : cursor + size]
+                cursor += size
+                batch_start = date.fromisoformat(batch[-1])
+                batch_end = date.fromisoformat(batch[0])
+                history = read_daily_facts(
+                    store,
+                    selection.source,
+                    table,
+                    **dict(
+                        options,
+                        codes=tuple(unresolved) if codes else (),
+                        start=batch_start,
+                        end=batch_end,
+                        axis="date",
+                        required_fields=(),
+                    ),
+                )["rows"]
+                for code, day_text in latest_by_code(history).items():
+                    latest.setdefault(code, day_text)
+                if codes:
+                    unresolved = [code for code in unresolved if code not in latest]
+        coverage["latest"] = latest
     return BrowsePage(rows.iloc[(page - 1) * page_size:page * page_size], count,
                       tuple(gaps), coverage)
 
@@ -963,7 +1141,7 @@ def _browse_daily(store, selection, page, page_size):
 
 def browse_page(
     store, selection: BrowseSelection, *, scopes: tuple[dict, ...], page: int, page_size: int,
-    describe_amounts=None, registration_scope=None, range_cache=None,
+    describe_amounts=None, registration_scope=None, range_cache=None, evidence_reader=None,
 ) -> BrowsePage:
     columns = browse_columns(selection.table, selection.source)
     if (
@@ -982,9 +1160,20 @@ def browse_page(
         raise ValueError("请选择最多 30 个对象、366 天及不超过 200 行的分页范围")
     if "code" in columns and not selection.subjects:
         raise ValueError("请选择至少一个观察对象")
+    if selection.cutoff is not None and selection.cutoff.utcoffset() is None:
+        raise ValueError("信息截止须带时区")
     if isinstance(selection.source, DailyRef):
-        return _browse_daily(store, selection, page, page_size)
-    if selection.table == "daily_bars":
+        with track_file_dependencies():
+            return _browse_daily(store, selection, page, page_size)
+    if selection.cutoff is not None and (
+        selection.table in ("daily_bars", "index_bars", "calendar", "security_status")
+        or selection.archive_replay and selection.table == "adjustment_factors"
+    ):
+        if evidence_reader is None:
+            raise ValueError("缺少可核对原试算信息截止的读取入口")
+        records, scopes = evidence_reader(selection, scopes)
+        rows, count, gaps, coverage = _evidence_page(selection, scopes, page, page_size, records)
+    elif selection.table == "daily_bars":
         rows, count, gaps, coverage = _bars(store, selection, scopes, page, page_size,
                                           describe_amounts=describe_amounts, range_cache=range_cache)
     else:
@@ -1004,7 +1193,8 @@ def browse_page(
                 )
         if selection.product_id:
             axis = selection.axis or next(iter(_axes(selection.table)), "")
-            manifest = load_library(store, selection.source) if isinstance(selection.source, LibraryRef) else None
+            manifest = (library_metadata(store, selection.source, table=selection.table)
+                        if isinstance(selection.source, LibraryRef) else None)
             coverage["product_range"] = _product_range(
                 store, selection, scopes, axis, manifest, range_cache, registration_scope,
             )
@@ -1078,7 +1268,7 @@ def _identity_reads(store, selection, scopes, tables):
         columns = TABLE_SCHEMAS[table]["columns"]
         code = "code" if "code" in columns else "board_id"
         for owner, ref, product, _, left, right in _authorized_scopes(store, selection, scopes, table):
-            permitted = permitted_fields[(str(owner.root.resolve()), ref.snapshot_id, table, product)]
+            permitted = permitted_fields[(str(_resolved_directory(owner.root)), ref.snapshot_id, table, product)]
             if code not in permitted:
                 continue
             subjects, left, right = _product_read_scope(owner, product, codes=(), start=left, end=right) or (
@@ -1099,7 +1289,7 @@ def _identity_reads(store, selection, scopes, tables):
 
 def _identity_publication_stamp(read):
     """该登记随资产发布的时点；行内没有公开时点时用它核准日期。"""
-    manifest = read["owner"].load_manifest(read["ref"])
+    manifest = read["owner"]._range_manifest(read["ref"], read["table"])
     stamps = [
         item.get("source", {}).get("published_at") or item.get("source", {}).get("obtained_at")
         for item in manifest.get("items", ())
@@ -1113,43 +1303,11 @@ def lookup_objects(store, selection, *, scopes, needle):
     needle = needle.strip().casefold()
     if not needle:
         return []
-    queries, args = [], []
-    for read in _identity_reads(store, selection, scopes, IDENTITY_TABLES):
-        table, columns, code, permitted = read["table"], read["columns"], read["code"], read["permitted"]
-        product = read["product"]
-        name_allowed = "name" in columns and "name" in permitted
-        label = '"name"' if name_allowed else "'名称受限'" if "name" in columns else f'"{code}"'
-        match = f'contains(lower("{code}"), ?)'
-        needles = [needle]
-        if name_allowed:
-            match += ' OR contains(lower("name"), ?)'
-            needles.append(needle)
-        filters = [f"({match})", "product_id = ?"]
-        values = [read["paths"], *needles, product]
-        if read["subjects"]:
-            filters.append(f'"{code}" IN (SELECT unnest(?))')
-            values.append(list(read["subjects"]))
-        span = IDENTITY_SPANS.get(table)
-        if span and set(span).issubset(columns):
-            begin, end = span
-            filters += [
-                f"""(NULLIF("{begin}", '') IS NULL OR "{begin}" <= ?)""",
-                f"""(NULLIF("{end}", '') IS NULL OR "{end}" >= ?)""",
-            ]
-            values += [read["right"].isoformat(), read["left"].isoformat()]
-        queries.append(
-            f'SELECT "{code}" AS code, {label} AS name, ? AS product FROM '
-            f"read_parquet(?, union_by_name=true) WHERE {' AND '.join(filters)}"
-        )
-        # The constant in SELECT precedes the path parameter.
-        args.extend([product, *values])
-    if not queries:
-        return []
-    with duckdb.connect() as conn:
-        result = conn.execute(
-            f"SELECT DISTINCT * FROM ({' UNION ALL '.join(queries)}) ORDER BY name, code, product LIMIT 30", args
-        ).fetchall()
-    return result
+    candidates = identity_candidates(
+        store, selection, scopes=scopes, needle=needle, day=selection.end, cutoff=selection.cutoff,
+    )
+    labels = {(row["code"], row["name"] or row["code"], row["product_id"]) for row in candidates}
+    return sorted(labels, key=lambda row: (row[1], row[0], row[2]))[:30]
 
 
 def identity_candidates(store, selection, *, scopes, needle, day=None, cutoff=None):
@@ -1196,6 +1354,9 @@ def identity_candidates(store, selection, *, scopes, needle, day=None, cutoff=No
                 f"""(NULLIF("{end}", '') IS NULL OR "{end}" >= ?)""",
             ]
             values += [read["right"].isoformat(), read["left"].isoformat()]
+        elif table == "security_observations" and day is not None:
+            filters.append('"date" = ?')
+            values.append(day.isoformat())
         with duckdb.connect() as conn:
             frame = conn.execute(
                 f"SELECT {projection} FROM read_parquet(?, union_by_name=true) "

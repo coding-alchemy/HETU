@@ -184,7 +184,7 @@ def test_reference_search_continues_past_twenty_candidates(monkeypatch, tmp_path
     )
     from hetu_quant.factors.core import CN
     from hetu_quant.ui import factor_page
-    from test_factor_workbench import choose_factor, open_factors
+    from test_factor_workbench import choose_factor, compute_button, open_factors
 
     start, end = date(2024, 1, 2), date(2024, 2, 5)
     trading_days = [
@@ -221,7 +221,7 @@ def test_reference_search_continues_past_twenty_candidates(monkeypatch, tmp_path
     page.date_input(key="factor_date_price_momentum").set_value(end)
     page.number_input(key="factor_param_price_momentum_skip").set_value(0).run()
     assert not page.session_state["factor_attempts"]
-    page.button(key="factor_compute").click().run()
+    compute_button(page).click().run()
     runs = page.session_state["factor_runs"]
     if runs.future is not None:
         runs.future.result(timeout=45)

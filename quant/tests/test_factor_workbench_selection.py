@@ -593,7 +593,11 @@ def test_valuation_compares_published_members_in_workbench(tmp_path, monkeypatch
     assert page.selectbox(key="factor_source_earnings_yield").value == library.library_id
     assert page.date_input(key="factor_date_earnings_yield").value == expected_day
     captions = [item.value for item in page.caption]
-    assert any(f"本次请求 {expected_day}" in item and library.library_id in item for item in captions)
+    source_options = page.selectbox(key="factor_source_earnings_yield").options
+    assert any("· 数据合集" in label and "尾号" not in label for label in source_options)
+    assert any(f"本次请求 {expected_day}" in item and "· 数据合集" in item and "尾号" not in item
+               for item in captions)
+    assert f"完整版本编号 {library.library_id}" in captions
     assert not page.session_state["factor_attempts"]
     run_trial(page)
     attempt, = page.session_state["factor_attempts"].values()
@@ -649,7 +653,7 @@ def test_historic_native_quotes_remain_available_to_automatic_workbench(tmp_path
 
 def test_historic_name_search_uses_date_even_with_automatic_cutoff(tmp_path, monkeypatch):
     from hetu_quant.ui import factor_page
-    from test_factor_workbench import choose_factor, open_factors
+    from test_factor_workbench import choose_factor, compute_button, open_factors
 
     ref = usability_identity_case(tmp_path / "rename", variant="rename")
     page = open_factors(monkeypatch, tmp_path)
@@ -660,11 +664,11 @@ def test_historic_name_search_uses_date_even_with_automatic_cutoff(tmp_path, mon
     field = "factor_subjects_price_momentum"
     page.text_input(key=field).set_value(WORKBENCH_NAME).run()
     assert any("未找到可核对的对象" in item.value for item in page.caption)
-    assert page.button(key="factor_compute").disabled
+    assert compute_button(page).disabled
     assert not page.session_state["factor_attempts"]
     for needle in (WORKBENCH_OLD_NAME, WORKBENCH_CODE):
         page.text_input(key=field).set_value(needle).run()
-        assert not page.button(key="factor_compute").disabled
+        assert not compute_button(page).disabled
         assert any(f"{WORKBENCH_OLD_NAME} · {WORKBENCH_CODE}" in item.value for item in page.caption)
     page.button(key="factor_latest_date_price_momentum").click().run()
     page.text_input(key=field).set_value(WORKBENCH_NAME).run()

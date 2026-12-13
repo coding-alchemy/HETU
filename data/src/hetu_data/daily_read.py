@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from hetu_data.access import AccessDenied
+from hetu_data.access import EXPORT_FIELD_KEYS, AccessDenied, declared_fields
 from hetu_data.catalog import CN
 from hetu_data.daily_store import (
     _DISCLOSURES,
@@ -115,21 +115,22 @@ def permitted_fields(store, row, purpose, operation, *, paid_scope=_paid_row_in_
     if uses:
         if any(not isinstance(scope, (list, tuple)) or purpose not in scope for scope in uses):
             return set()
-    elif paid or purpose != "daily_archive":
+    elif not (purpose == "factor_calculation" and operation == "read" or not paid and purpose == "daily_archive"):
         return set()
     declared = [entry["allowed_operations"] for entry in bounds if "allowed_operations" in entry]
     if (operation != "read" and not declared) or any(
         not isinstance(ops, (tuple, list)) or operation not in ops for ops in declared
     ):
         return set()
+    if operation == "download" and (
+        any("read" not in ops for ops in declared) or any(entry.get("allow_export") is False for entry in bounds)
+    ):
+        return set()
     if paid and not paid_scope(store, row, product, permission):
         return set()
-    fields = set(values)
-    for entry in bounds:
-        if "allowed_fields" in entry:
-            allowed = entry["allowed_fields"]
-            fields.intersection_update(allowed if isinstance(allowed, (list, tuple)) else ())
-    return fields
+    keys = ("allowed_fields", *EXPORT_FIELD_KEYS) if operation == "download" else ("allowed_fields",)
+    fields = declared_fields(bounds, keys)
+    return set(values) if fields is None else fields.intersection(values)
 
 
 def permitted_local_original(store, row, purpose, operation, *, retained=True):
@@ -355,15 +356,33 @@ def _selection_rows(store, ref, table, *, codes, start, end, product_id, axis):
     return scan_rows(store, ref.sequence, table, start=start, end=end, codes=codes, product_id=product_id)
 
 
-def _calendar_market(store, row):
+def _calendar_markets(store, row):
     from hetu_data.archive import _archive_calendar_market
 
     product = row["values"].get("product_id")
     config = store.config["products"].get(product) or {}
-    markets = config.get("markets") or ()
-    if len(markets) == 1:
-        return markets[0]
-    return config.get("fixed_market") or _archive_calendar_market(product)
+    fixed = config.get("fixed_market") or _archive_calendar_market(product)
+    return (fixed,) if fixed else tuple(config.get("markets") or ())
+
+
+def _calendar_market(store, row):
+    markets = _calendar_markets(store, row)
+    return markets[0] if len(markets) == 1 else None
+
+
+def _market_calendar_rows(store, rows, market, as_of):
+    """A shared calendar may cover only a subset of exchanges. Specific days take precedence."""
+    specific, common = [], []
+    for row in rows:
+        markets = _calendar_markets(store, row)
+        if markets and market not in markets:
+            continue
+        if len(markets) != 1:
+            common.append(row)
+        elif _known_at(row, as_of, "is_trading_day"):
+            specific.append(row)
+    covered = {row["day"] for row in specific}
+    return specific + [row for row in common if row["day"] not in covered]
 
 
 def _action_registration_events(candidates, cutoff):
@@ -662,6 +681,7 @@ def project_daily_rows(store, table, candidates, columns, purpose, operation, as
                 evidence = {**result, "field_evidence": attestations, "_daily_table": table}
                 if table == "calendar":
                     evidence["_daily_market"] = _calendar_market(store, rows[0])
+                    evidence["_calendar_product_markets"] = _calendar_markets(store, rows[0])
                 evidence_rows.append(evidence)
     if not output and not gaps:
         gaps.append(dict(reason="no_known_rows" if as_of else "no_rows"))
@@ -709,11 +729,7 @@ def read_daily_facts(
         rows = [row for row in rows if row["values"].get("product_id") in allowed]
         pending = [row for row in pending if row["values"].get("product_id") in allowed]
     if table == "calendar" and calendar_market is not None:
-        scoped = [row for row in rows if _calendar_market(store, row) == calendar_market
-                  and _known_at(row, as_of, "is_trading_day")]
-        specific_days = {row["day"] for row in scoped}
-        common = [row for row in rows if _calendar_market(store, row) is None and row["day"] not in specific_days]
-        rows = scoped + common if calendar_market else common
+        rows = _market_calendar_rows(store, rows, calendar_market, as_of)
     result = project_daily_rows(
         store, table, rows, columns, purpose, operation, as_of, start=start, end=end, axis=axis,
         product_id=product_id, required_fields=required_fields, attest=attest,
@@ -753,18 +769,28 @@ def calendar_schedule(store, sequence, start, end, purpose, as_of=None, operatio
     by_day = defaultdict(list)
     for row in scan_rows(store, sequence, "calendar", start=start, end=end):
         if _known_at(row, as_of, "is_trading_day"):
-            by_day[_calendar_market(store, row), row["day"]].append(row)
-    schedules = defaultdict(dict)
-    for (market, day), rows in by_day.items():
-        scopes = [permitted_fields(store, row, purpose, operation) for row in rows]
-        qualified = [fields if "date" in fields else set() for fields in scopes]
-        result, _, _, _ = _select_fields(rows, qualified, ("is_trading_day",), as_of)
-        schedules[market][day] = result.get("is_trading_day")
-    common = schedules.get(None, {})
-    return {market: common | schedules.get(market, {}) for market in (None, "SH", "SZ", "BJ")}
+            by_day[row["day"]].append(row)
+    schedules = {market: {} for market in (None, "SH", "SZ", "BJ")}
+    for day, entries in by_day.items():
+        # Markets relying on the same set of originals share the decision.
+        decisions = {}
+        for market, schedule in schedules.items():
+            rows = _market_calendar_rows(store, entries, market, as_of)
+            if not rows:
+                continue
+            key = tuple((row["sequence"], row["ordinal"]) for row in rows)
+            if key not in decisions:
+                scopes = [permitted_fields(store, row, purpose, operation) for row in rows]
+                qualified = [fields if "date" in fields else set() for fields in scopes]
+                result, _, _, _ = _select_fields(rows, qualified, ("is_trading_day",), as_of)
+                decisions[key] = result.get("is_trading_day")
+            schedule[day] = decisions[key]
+    return schedules
 
 
-def daily_quote_coverage(store, ref, codes, start, end, result, *, purpose="daily_archive", operation="read"):
+def daily_quote_coverage(
+    store, ref, codes, start, end, result, *, purpose="daily_archive", operation="read", as_of=None,
+):
     frame = result["rows"]
     gaps = list(result["gaps"])
     fields = set(frame.columns) - {"code", "date", "product_id", "source_ref"}
@@ -773,7 +799,7 @@ def daily_quote_coverage(store, ref, codes, start, end, result, *, purpose="dail
         return dict(actual=len(actual), expected=None, no_trade=0, unknown=None), gaps
     observed = set(actual.dropna(subset=["code", "date"])[["code", "date"]].itertuples(index=False, name=None))
     schedule = calendar_schedule(store.current_daily_permissions(), ref.sequence, start, end, purpose,
-                                 operation=operation)
+                                 as_of=as_of, operation=operation)
     days = pd.date_range(start, end).strftime("%Y-%m-%d")
     uncovered = {code for code in codes if any(
         (code, day) not in observed and schedule.get(code.rsplit(".", 1)[-1], schedule[None]).get(day) is not False
@@ -783,7 +809,7 @@ def daily_quote_coverage(store, ref, codes, start, end, result, *, purpose="dail
     if uncovered:
         statuses = read_daily_facts(
             store, ref, "security_status", codes=tuple(sorted(uncovered)), start=start, end=end,
-            columns=("code", "date", "is_suspended"), purpose=purpose, operation=operation,
+            columns=("code", "date", "is_suspended"), purpose=purpose, operation=operation, as_of=as_of,
         )["rows"].dropna()
         suspended = {(row.code, row.date) for row in statuses.itertuples(index=False) if row.is_suspended is True}
     expected = closed = unknown = 0
@@ -807,5 +833,5 @@ def daily_quote_coverage(store, ref, codes, start, end, result, *, purpose="dail
                                  reason="missing_row" if state else "calendar_unknown"))
     coverage = dict(actual=len(observed), expected=expected if not unknown else None, no_trade=closed, unknown=unknown)
     if coverage["expected"] == 0:
-        gaps = [gap for gap in gaps if gap["reason"] != "no_rows"]
+        gaps = [gap for gap in gaps if gap["reason"] not in ("no_rows", "no_known_rows")]
     return coverage, gaps

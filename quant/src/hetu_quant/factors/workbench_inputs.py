@@ -4,21 +4,30 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import date
 
-from hetu_data.library import load_library, revision_replacements, selected_snapshot_assets
+from hetu_data.library import library_metadata
 from hetu_data.models import DailyRef, SnapshotRef
+from hetu_data.store import TABLE_SCHEMAS
 
 from hetu_quant.backtest_data import _permission_sources
 
 from .catalog import get_factor
 from .core import MissingFact, TeachingSource, iso_day, parameter_identity
-from .daily_inputs import describe_daily, preview_daily_scope, project_trial
-from .series import is_price_index_quote, pair_calendar_dependencies, pair_sample_days
+from .daily_inputs import daily_calendar_rows, describe_daily, preview_daily_scope, project_trial
+from .series import (
+    effective_session,
+    is_price_index_quote,
+    pair_calendar_dependencies,
+    pair_sample_days,
+    session_request,
+)
 from .sources import (
     MOMENTUM_PRICE_FACTORS,
+    _allows_evidence_export,
     _business_day,
     _business_days,
     _daily_start,
     _daily_window_size,
+    _evidence_export_fields,
     _fields,
     _known,
     _native_records,
@@ -28,12 +37,12 @@ from .sources import (
     _supplementary,
     _table_products,
     calendar_market,
-    calendar_records,
     calendar_witnesses,
+    factor_assets,
+    local_calendar_rows,
     open_calendar_days,
     product_scope,
     quote_subject,
-    read_calendar_product,
     select_versions,
     teaching_document,
 )
@@ -45,21 +54,28 @@ class CoveragePreview:
     checks: tuple[dict, ...]
 
 
-def _local_calendar(store, trial, left):
-    revisions = (
-        () if isinstance(trial.source, SnapshotRef) else load_library(store, trial.source)["revision_selections"]
-    )
-    replacements = revision_replacements(revisions, "calendar")
-    records = [
-        row
-        for owner, ref, manifest in selected_snapshot_assets(store, trial.source, "calendar")
-        for product in sorted(_permitted_products(owner, manifest, "calendar", trial.purpose))
-        for row in read_calendar_product(
-            owner, ref, manifest, product, trial.purpose, left, trial.trade_date, trial.cutoff,
-            replacement=(str(owner.root.resolve()), ref.snapshot_id, product) in replacements,
-        )
-    ]
-    return calendar_records(records, trial.cutoff, revisions)
+def preview_session(store, trial, selection):
+    """取价预告与覆盖核对共用有效日，保留用户提交的原请求。"""
+    if trial.archive_replay or isinstance(trial.source, TeachingSource):
+        return trial
+    request = trial.request
+    if isinstance(trial.source, DailyRef) and trial.factor_id in MOMENTUM_PRICE_FACTORS:
+        # 按日发布不经过自动选源，按该固定序号和截止核对交易日历。
+        rows = daily_calendar_rows(store, trial.source, trial.purpose, request)
+        markets = {calendar_market(code) for code in trial.subjects}
+        if benchmark := request.parameters.get("benchmark"):
+            markets.add(calendar_market(benchmark))
+        day = effective_session(request, {market: calendar_witnesses(rows, market) for market in markets})
+    elif selection is not None and selection.source == trial.source:
+        day = next((
+            date.fromisoformat(item["day"]) for item in selection.basis if item["kind"] == "effective_session"
+        ), None)
+    else:
+        return trial
+    if day is None or day == trial.trade_date:
+        return trial
+    adjusted = session_request(request, day)
+    return replace(trial, trade_date=adjusted.trade_date, cutoff=adjusted.cutoff)
 
 
 def _daily_checks(store, trial, dependencies, quote_subjects):
@@ -83,7 +99,7 @@ def _daily_checks(store, trial, dependencies, quote_subjects):
     skip = request.parameters.get("skip", 0) if request.factor_id in ("price_momentum", "absolute_momentum") else 0
 
     def calendars_from(left):
-        records = _local_calendar(store, trial, left)
+        records = local_calendar_rows(store, trial.source, trial.purpose, left, trial.trade_date, trial.cutoff)
         return {code: calendar_witnesses(records, calendar_market(code)) for code in subjects}
 
     left = _daily_start(replace(request, subjects=subjects), [])
@@ -122,7 +138,7 @@ def _daily_checks(store, trial, dependencies, quote_subjects):
                 result.append(dict(
                     state="missing" if closed else "pending", subject=subject, field="calendar",
                     start=end, end=end, purpose=trial.purpose,
-                    reason="已证休市，请显式选择观察日" if closed else "当日交易属性待证",
+                    reason="已证休市" if closed else "当日交易属性待证",
                 ))
                 continue
             sessions = sorted(day for day, flags in calendar.items() if flags == {True})
@@ -159,12 +175,12 @@ def _daily_checks(store, trial, dependencies, quote_subjects):
 
     supplementary = {key for key, _ in coordinates("daily_bars")}
     registered_proofs = {(owner.root.resolve(), ref.snapshot_id)
-                         for owner, ref, _ in selected_snapshot_assets(store, trial.source, "knowledge_evidence")}
+                         for owner, ref, _ in factor_assets(store, trial.source, "knowledge_evidence")}
     observed, attested = set(), set()
     index_versions = list(supplementary_rows.get("index_bars", ()))
     suspended = {key for key, row in coordinates("security_status") if row.get("is_suspended") is True}
     for table in ("daily_bars", "index_bars", "security_status"):
-        for owner, ref, manifest in selected_snapshot_assets(store, trial.source, table):
+        for owner, ref, manifest in factor_assets(store, trial.source, table):
             for product in _permitted_products(owner, manifest, table, trial.purpose):
                 columns = (
                     ("code", "date", "is_suspended", "product_id", "source_ref")
@@ -351,7 +367,7 @@ def _has_other_permitted_input(store, trial, checked_tables):
         registered = {entry["table"] for entry in store.load_manifest(trial.source)["table_files"]}
     else:
         registered = {
-            table for asset in load_library(store, trial.source)["asset_snapshots"] for table in asset["tables"]
+            table for asset in library_metadata(store, trial.source)["asset_snapshots"] for table in asset["tables"]
         }
     return any(
         product_scope(
@@ -359,12 +375,19 @@ def _has_other_permitted_input(store, trial, checked_tables):
             subjects=trial.subjects, start=date.min, end=trial.trade_date, fields=(),
         )["allowed"]
         for table in sorted(registered - checked_tables)
-        for owner, ref, manifest in selected_snapshot_assets(store, trial.source, table)
+        for owner, ref, manifest in factor_assets(store, trial.source, table)
         for product in sorted(_table_products(manifest, table))
     )
 
 
 def preview_inputs(store, trial):
+    if trial.archive_replay:
+        definition = get_factor(trial.factor_id)
+        return CoveragePreview(True, (dict(
+            table="daily_bars", field="、".join(definition.fields["daily_bars"]),
+            state="pending", subject=", ".join(trial.subjects),
+            end=trial.trade_date, purpose=trial.purpose, reason="按固定发布复算，实际窗口在运行时核对",
+        ),))
     if isinstance(trial.source, DailyRef):
         scoped = preview_daily_scope(store, trial.source, trial.request, get_factor(trial.factor_id))
         checks = tuple(
@@ -382,6 +405,19 @@ def preview_inputs(store, trial):
     allowed_source = teaching
     quote_subjects = trial.subjects
     declared = ()
+    supplemented = set()
+    if not teaching and "market_cap" in dependencies and "daily_bars" not in dependencies:
+        known = local_calendar_rows(store, trial.source, trial.purpose, date.min, trial.trade_date, trial.cutoff)
+        markets = {calendar_market(code) for code in trial.subjects}
+        effective = effective_session(request, {market: calendar_witnesses(known, market) for market in markets})
+        request = session_request(request, effective)
+        for table, versions in _supplementary(store, trial.source, get_factor(trial.factor_id), dependencies).items():
+            if any(
+                row.get("code") in trial.subjects
+                and (table != "market_cap" or row.get("date") == str(request.trade_date))
+                for row in select_versions(versions, request.cutoff, table=table)
+            ):
+                supplemented.add(table)
     if not teaching and trial.factor_id in MOMENTUM_PRICE_FACTORS:
         definition = get_factor(trial.factor_id)
         proofs = _supplementary(store, trial.source, definition, {"sector_proxies": ()})
@@ -420,7 +456,7 @@ def preview_inputs(store, trial):
                 )
             )
             continue
-        for owner, ref, manifest in selected_snapshot_assets(store, trial.source, table):
+        for owner, ref, manifest in factor_assets(store, trial.source, table):
             for product in sorted(_table_products(manifest, table)):
                 registered = True
                 scope = product_scope(
@@ -454,6 +490,8 @@ def preview_inputs(store, trial):
         if not registered:
             if table == "sector_proxies" and declared:
                 checks.append(dict(base, state="pending", reason="存在已登记的板块代理凭据"))
+            elif table in supplemented:
+                checks.append(dict(base, state="pending", reason="有获准补证，数值待核对"))
             else:
                 checks.append(dict(base, state="missing", reason="未登记此原生表；补证待核对"))
     if not teaching:
@@ -462,7 +500,7 @@ def preview_inputs(store, trial):
             if table != "calendar" and not (trial.factor_id == "traded_amount" and table == "corporate_actions")
             for field in fields
         }
-        for owner, ref, manifest in selected_snapshot_assets(store, trial.source, "knowledge_evidence"):
+        for owner, ref, manifest in factor_assets(store, trial.source, "knowledge_evidence"):
             provided = _table_products(manifest, "knowledge_evidence")
             permitted = _permitted_products(owner, manifest, "knowledge_evidence", trial.purpose)
             allowed_source |= bool(permitted)
@@ -532,9 +570,90 @@ def _visible_time(item, cutoff):
     return all(_known(item[key], cutoff) for key in ("available_at", "published_at", "released_at") if item.get(key))
 
 
-def _visible_references(value, rights, origin=None):
+_STRUCTURAL_EVIDENCE_KEYS = frozenset((
+    "source_root", "snapshot_id", "product_id", "registration_product_id",
+    "available_at", "published_at", "released_at", "observed_at",
+    "subject", "field", "period", "source", "reason", "evidence", "event",
+    "value", "unit", "components", "inputs", "row_index", "gap_index",
+    "close_derived_from", "previous_close_confirmed", "action_coverage",
+    "applied_actions", "adjustment_basis", "sector_proxy", "field_evidence",
+    "invalid_quote_fields", "quote_table", "existence_field", "announcement",
+    "weights", "original_members", "member_bars", "fact_key", "record_key",
+    "revision_role", "observation_status", "kind", "event_id", "table_name",
+    "verified", "sha256", "matched", "source_ref", "observed_source_ref",
+    "evidence_ref", "revision_evidence_ref",
+))
+_PRODUCT_DATA_FIELDS = (
+    frozenset(column for schema in TABLE_SCHEMAS.values() for column in schema["columns"])
+    | frozenset(("provider_pre_close", "close", "high", "low"))
+) - _STRUCTURAL_EVIDENCE_KEYS
+_EXPORT_METADATA = _STRUCTURAL_EVIDENCE_KEYS - {
+    "value", "unit", "available_at", "published_at", "released_at", "observed_at",
+    "event_id", "kind", "fact_key", "record_key", "table_name", "verified", "sha256", "matched",
+}
+
+
+def _field_permitted(field, fields, *, derived_from_raw=False):
+    if field in fields:
+        return True
+    if derived_from_raw and field in ("close", "high", "low") and f"{field}_raw" in fields:
+        return True
+    return False
+
+
+def _export_field_scope(rights, root, snapshot, product, registration):
+    fields = rights.get((root, snapshot, product))
+    registered = rights.get((root, snapshot, registration))
+    if registered is not None:
+        fields = registered if fields is None else fields & registered
+    return fields
+
+
+def _merged_quotes(row):
+    if not row.get("code") or not row.get("date") or row.get("product_id") or row.get("registration_product_id"):
+        return None
+    quotes = row.get("field_evidence")
+    if quotes and all(
+        isinstance(quote, dict) and "value" in quote and quote.get("source_root") and quote.get("snapshot_id")
+        for quote in quotes.values()
+    ):
+        return quotes
+    return None
+
+
+def _merged_quote_fields(quotes, rights):
+    # _join_daily attests each field separately. An agreeing copy may support
+    # the value, but its grant cannot authorize another copy's provenance.
+    proofs, denied, scopes = {}, set(), []
+    for field, quote in quotes.items():
+        primary = {key: item for key, item in quote.items() if key != "corroborating_sources"}
+        visible = []
+        for witness in (primary, *quote.get("corroborating_sources", ())):
+            scope = _export_field_scope(
+                rights, witness.get("source_root"), witness.get("snapshot_id"),
+                witness.get("product_id"), witness.get("registration_product_id"),
+            )
+            scopes.append(scope)
+            if scope is None or field in scope:
+                visible.append(_visible_references(witness, rights, export=True))
+            else:
+                visible.append(None)
+        selected, *copies = visible
+        copies = [copy for copy in copies if copy is not None]
+        if selected is None and not copies:
+            denied.add(field)
+            continue
+        proofs[field] = selected if selected is not None else {}
+        if copies:
+            proofs[field]["corroborating_sources"] = copies
+    return proofs, denied, scopes
+
+
+def _visible_references(value, rights, origin=None, *, export=False, withheld_quotes=None):
     if isinstance(value, (tuple, list)):
-        return type(value)(_visible_references(item, rights, origin) for item in value)
+        return type(value)(
+            _visible_references(item, rights, origin, export=export, withheld_quotes=withheld_quotes) for item in value
+        )
     if not isinstance(value, dict):
         return value
     root, snapshot, product, registration = origin or (None, None, None, None)
@@ -554,13 +673,69 @@ def _visible_references(value, rights, origin=None):
         key for key, (owner, field) in labels.items()
         if (fields := rights.get((root, snapshot, owner))) is not None and field not in fields
     }
-    return {
-        key: _visible_references(item, rights, (root, snapshot, product, registration))
-        for key, item in value.items() if key not in hidden
-    }
+    product_fields = rights.get((root, snapshot, product)) if product is not None else None
+    if export:
+        product_fields = _export_field_scope(rights, root, snapshot, product, registration)
+    if export and product_fields == set():
+        return {}
+    derived_from_raw = value.get("close_derived_from") == "close_raw"
+    quote_proofs = None
+    if export and (quotes := _merged_quotes(value)):
+        quote_proofs, denied, scopes = _merged_quote_fields(quotes, rights)
+        if withheld_quotes is not None:
+            withheld_quotes.update(denied)
+        if all(scope == set() for scope in scopes):
+            return {}
+        hidden.update(field for field in ("code", "date") if all(
+            scope is not None and field not in scope for scope in scopes
+        ))
+        if derived_from_raw:
+            denied.update(field for field in ("close", "high", "low") if f"{field}_raw" in denied)
+            if "close" in denied:
+                hidden.add("close_derived_from")
+        hidden.update(key for key in value if any(
+            key == field or key.startswith(f"{field}_") for field in denied
+        ))
+    if product_fields is not None:
+        for key in value:
+            scoped = key not in _EXPORT_METADATA if export else key in _PRODUCT_DATA_FIELDS
+            if scoped and not _field_permitted(
+                key, product_fields, derived_from_raw=derived_from_raw
+            ):
+                hidden.add(key)
+            elif key.endswith(("_unit", "_currency")):
+                base = key.rsplit("_", 1)[0]
+                if base in _PRODUCT_DATA_FIELDS and not _field_permitted(
+                    base, product_fields, derived_from_raw=derived_from_raw
+                ):
+                    hidden.add(key)
+        if export and not {"source_ref", "evidence_ref"}.intersection(product_fields):
+            hidden.update({"source_root", "snapshot_id", "product_id", "registration_product_id"} - product_fields)
+    projected = {}
+    for key, item in value.items():
+        if key in hidden:
+            continue
+        if key == "field_evidence" and quote_proofs is not None:
+            if quote_proofs:
+                projected[key] = quote_proofs
+            continue
+        if key in ("invalid_quote_fields", "field_evidence") and isinstance(item, dict) and product_fields is not None:
+            filtered = {
+                subkey: _visible_references(subval, rights, (root, snapshot, product, registration), export=export)
+                for subkey, subval in item.items()
+                if (not export and subkey not in _PRODUCT_DATA_FIELDS)
+                or _field_permitted(subkey, product_fields, derived_from_raw=derived_from_raw)
+            }
+            if filtered:
+                projected[key] = filtered
+            continue
+        projected[key] = _visible_references(
+            item, rights, (root, snapshot, product, registration), export=export, withheld_quotes=withheld_quotes,
+        )
+    return projected
 
 
-def _origins(value, asset=None):
+def _origins(value, asset=None, *, skip_merged_quotes=False):
     if isinstance(value, dict):
         if value.get("snapshot_id") and value.get("source_root"):
             asset = {"snapshot_id": value["snapshot_id"], "source_root": value["source_root"]}
@@ -568,26 +743,37 @@ def _origins(value, asset=None):
         elif asset and (value.get("product_id") or value.get("registration_product_id")):
             yield dict(value, **asset)
         for key, item in value.items():
-            if key != "_workbench_calendar":
-                yield from _origins(item, asset)
+            if key == "_workbench_calendar" or (
+                skip_merged_quotes and key == "field_evidence" and _merged_quotes(value)
+            ):
+                continue
+            yield from _origins(item, asset, skip_merged_quotes=skip_merged_quotes)
     elif isinstance(value, (list, tuple)):
         for item in value:
-            yield from _origins(item, asset)
+            yield from _origins(item, asset, skip_merged_quotes=skip_merged_quotes)
 
 
 def _current_rights(store, trial, access):
     current = {}
+    if trial.archive_replay:
+        from .archive_inputs import archive_current_rights
+
+        return archive_current_rights(store, trial.source, access)
+    store = store.current_daily_permissions()
     for table in {entry["table"] for entry in access}:
-        for owner, ref, manifest in selected_snapshot_assets(store, trial.source, table):
+        for owner, ref, manifest in factor_assets(store, trial.source, table):
+            if owner is not store:
+                owner = owner.current_daily_permissions()
             for product in _permitted_products(owner, manifest, table, trial.purpose):
                 sources, permission = _permission_sources(owner, manifest, table, product)
                 grant = owner._grant(product) if owner.product(product).get("fee_class") == "paid" else None
                 declarations = (owner.product(product).get("permission") or {}, permission, *sources)
-                allow_export = any(item.get("allow_export") is True for item in declarations)
-                if any(item.get("allow_export") is False for item in declarations):
-                    allow_export = False
+                allow_export = _allows_evidence_export(declarations)
                 fields = _permission_fields(owner, manifest, table, product)
-                current[str(owner.root.resolve()), ref.snapshot_id, table, product] = (grant, allow_export, fields)
+                export_fields = _evidence_export_fields(declarations, fields)
+                current[str(owner.root.resolve()), ref.snapshot_id, table, product] = (
+                    grant, allow_export, fields, export_fields,
+                )
     return current
 
 
@@ -602,10 +788,12 @@ def _calendar_groups(value):
             yield from _calendar_groups(child)
 
 
-def _needed_access(item, access, *, has_calendar):
+def _needed_access(item, access, *, has_calendar, skip_merged_quotes=False):
     origins = list(_origins(item))
     if not origins:
         return access
+    if skip_merged_quotes:
+        origins = _origins(item, skip_merged_quotes=True)
     assets = {}
     for origin in origins:
         key = origin["source_root"], origin["snapshot_id"]
@@ -626,14 +814,14 @@ def _needed_access(item, access, *, has_calendar):
     ]
 
 
-def _still_allowed(entry, right, item):
+def _still_allowed(entry, right, item, *, skip_merged_quotes=False):
     if right is None:
         return False
     previous = entry.get("grant")
-    grant, _, permitted_fields = right
+    grant, _, permitted_fields, _ = right
     matches = [
         origin
-        for origin in _origins(item)
+        for origin in _origins(item, skip_merged_quotes=skip_merged_quotes)
         if (origin["source_root"], origin["snapshot_id"]) == (entry["root"], entry["id"])
         and entry["product"] in (origin.get("product_id"), origin.get("registration_product_id"))
     ]
@@ -677,7 +865,7 @@ def _still_allowed(entry, right, item):
     )
 
 
-def _annotate_announcements(store, trial, items, current, *, export=False):
+def _annotate_announcements(store, trial, items, current, *, export=False, export_rights=None):
     """为含回购公告的结果行附加字段状态与覆盖期间；只读已冻结事实和当前许可。"""
     from .announcement_fields import announcement_explanation, announcement_rows, coverage_rows
 
@@ -690,22 +878,34 @@ def _annotate_announcements(store, trial, items, current, *, export=False):
     if not targets:
         return
     rows = announcement_rows(store, trial)
-    def allowed(row):
+    def authorized(row, *, coverage=False):
         key = row["source_root"], row["snapshot_id"], "knowledge_evidence", row["registration_product_id"]
         right = current.get(key)
-        return right is not None and (not export or right[1])
+        if right is None or (export and not right[1]):
+            return None
+        if not export or right[3] is None:
+            return row
+        fields = right[3]
+        if not fields or (coverage and not {"start", "end"} <= fields):
+            return None
+        projected = _visible_references(row, export_rights, export=True)
+        # These keys select the applicable coverage records and are not serialized by the explanation.
+        projected.update(code=row.get("code"), kind=row.get("kind"))
+        read_fields = row.get("_workbench_allowed_fields")
+        projected["_workbench_allowed_fields"] = fields if read_fields is None else fields.intersection(read_fields)
+        return projected
 
     # These are optional facts read at the frozen cutoff with the current field and period grants.
     # An optional coverage record is authorized independently of the announcement it accompanies.
-    coverage = [row for row in coverage_rows(store, trial) if allowed(row)]
+    coverage = [proof for row in coverage_rows(store, trial) if (proof := authorized(row, coverage=True)) is not None]
     for item in targets:
         entry = next(
             entry for entry in item["inputs"]
             if isinstance(entry, dict) and entry.get("kind") == "buyback"
         )
         row = rows.get((entry.get("code"), entry.get("event_id")))
-        if row is not None and allowed(row):
-            item["announcement"] = announcement_explanation(store, trial, row, coverage=coverage)
+        if row is not None and (notice := authorized(row)) is not None:
+            item["announcement"] = announcement_explanation(store, trial, notice, coverage=coverage)
 
 
 def visible_evidence(store, trial, result, *, row_index=None, gap_index=None, operation="view", summary_only=False):
@@ -717,7 +917,7 @@ def visible_evidence(store, trial, result, *, row_index=None, gap_index=None, op
     source_id = describe_daily(trial.source) if daily else next(
         getattr(trial.source, name) for name in ("snapshot_id", "library_id", "case_id") if hasattr(trial.source, name)
     )
-    if result._source_ref != trial.source or (
+    if result._source_ref != trial.source or result.archive_replay != trial.archive_replay or (
         result.factor_id,
         result.version,
         result.subjects,
@@ -739,18 +939,27 @@ def visible_evidence(store, trial, result, *, row_index=None, gap_index=None, op
     access = result._access
     if not teaching and trial.source.root.resolve() != store.root.resolve():
         raise ValueError("所选结果属于另一数据根")
+    if operation == "download" and gap_index is not None:
+        if type(gap_index) is not int or not 0 <= gap_index < len(result.gaps):
+            raise ValueError("证据位置超出此次试算")
+        if not result.gaps[gap_index].get("evidence"):
+            return dict(permitted=False, reason="本缺口没有可下载的原件")
     if daily:
         return project_trial(
             store, trial, result, row_index=row_index, gap_index=gap_index, operation=operation,
             summary_only=summary_only,
         )
     current = {} if teaching else _current_rights(store, trial, access)
-    reference_rights = {}
-    for (root, snapshot, table, product), (_, _, fields) in current.items():
+    reference_rights, export_rights = {}, {}
+    for (root, snapshot, table, product), (_, allow_export, fields, export_fields) in current.items():
         # 字段白名单约束业务字段；知识凭据登记的原件引用与出处坐标不是业务字段，不得据此遮蔽。
         if fields is not None and table != "knowledge_evidence":
             key = root, snapshot, product
             reference_rights[key] = reference_rights.get(key, fields) & fields
+        if operation == "download" and (not allow_export or export_fields is not None):
+            export_fields = export_fields if allow_export else set()
+            key = root, snapshot, product
+            export_rights[key] = export_rights.get(key, export_fields) & export_fields
 
     def calendar_allowed(groups, *, export=False):
         # Each date may have several agreeing witnesses from the original calculation.
@@ -791,9 +1000,29 @@ def visible_evidence(store, trial, result, *, row_index=None, gap_index=None, op
         projected = _at_cutoff(deepcopy(item), trial.cutoff)
         if reference_rights:
             projected = _visible_references(projected, reference_rights)
-        return dict(projected, **{index_key: index}), (
-            bool(rights) and all(right[1] for right in rights) and calendar_allowed(groups, export=True)
-        )
+        if operation != "download":
+            return dict(projected, **{index_key: index}), False
+        export = bool(rights) and calendar_allowed(groups, export=True)
+        if export and not all(right[1] for right in rights):
+            # Quote-only product restrictions can redact individual fields.
+            # Other inputs still satisfy the existing whole-item download gate.
+            required = needed if trial.archive_replay else _needed_access(
+                item, needed, has_calendar=bool(groups) and index_key == "row_index", skip_merged_quotes=True,
+            )
+            export = all(entry not in required or right[1] for entry, right in zip(needed, rights, strict=True))
+        if export and export_rights:
+            withheld_quotes = set()
+            projected = _visible_references(projected, export_rights, export=True, withheld_quotes=withheld_quotes)
+            if index_key == "row_index" and (withheld_quotes or any(
+                right[3] is not None and not _still_allowed(
+                    entry, (right[0], True, right[3], None), item, skip_merged_quotes=True,
+                )
+                for entry, right in zip(needed, rights, strict=True)
+            )):
+                for key in ("value", "unit", "components"):
+                    projected.pop(key, None)
+            export = "value" in projected or any(projected.get("inputs", ())) or any(projected.get("evidence", ()))
+        return dict(projected, **{index_key: index}), export
 
     if row_index is not None or gap_index is not None:
         is_row = row_index is not None
@@ -804,7 +1033,9 @@ def visible_evidence(store, trial, result, *, row_index=None, gap_index=None, op
         if operation == "download" and not export:
             return dict(permitted=False, reason="缺少该明细的下载许可")
         if item is not None and is_row and not teaching:
-            _annotate_announcements(store, trial, [item], current, export=operation == "download")
+            _annotate_announcements(
+                store, trial, [item], current, export=operation == "download", export_rights=export_rights,
+            )
         return dict(
             permitted=item is not None, item=item, reason="" if item is not None else "当前许可不足，证据已遮蔽"
         )

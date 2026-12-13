@@ -1007,6 +1007,72 @@ def test_existing_results_remain_readable(tmp_path, monkeypatch):
     assert _jobs(tmp_path) == []
 
 
+def test_backtest_zip_requires_click_for_current_run(tmp_path, monkeypatch):
+    alpha = _publish_fake_backtest(tmp_path, "bt-fixture-alpha")
+    beta = _publish_fake_backtest(tmp_path, "bt-fixture-beta")
+    exported = []
+
+    def observe_export(ref, target):
+        exported.append(ref.run_id)
+        return export_backtest(ref, target)
+
+    monkeypatch.setattr("hetu_quant.ui.backtest_page.export_backtest", observe_export)
+    monkeypatch.setenv("HETU_QUANT_ROOT", str(tmp_path))
+    page = AppTest.from_file(str(APP_PATH)).run()
+    page.sidebar.radio(key="page_nav").set_value("回测").run()
+    page.radio(key="bt_view").set_value("查看已发布结果").run()
+    page.selectbox(key="bt_result_select").set_value(alpha.run_id).run()
+
+    page.selectbox(key="bt_result_select").set_value(beta.run_id)
+    page.button(key="bt_export_zip").click().run()
+    assert not page.exception
+    assert page.selectbox(key="bt_result_select").value == beta.run_id
+    assert exported == []
+    assert not page.get("download_button")
+    page.run()
+    assert exported == []
+
+    page.button(key="bt_export_zip").click().run()
+    run_id, contents, filename, _ = page.session_state["bt_export_payload"]
+    assert (run_id, filename) == (beta.run_id, f"{beta.run_id}.zip")
+    with zipfile.ZipFile(io.BytesIO(contents)) as archive:
+        assert json.loads(archive.read("backtest.json"))["run_id"] == beta.run_id
+    assert len(page.get("download_button")) == 1
+    page.run()
+    assert exported == [beta.run_id]
+
+
+@pytest.mark.parametrize("interruption", ["sidebar", "source", "published_result"])
+def test_backtest_zip_click_does_not_replay_after_interruption(tmp_path, monkeypatch, interruption):
+    ref = _publish_fake_backtest(tmp_path)
+    monkeypatch.setenv("HETU_QUANT_ROOT", str(tmp_path))
+    monkeypatch.setenv("HETU_DATA_ROOT", str(tmp_path))
+    page = AppTest.from_file(str(APP_PATH)).run()
+    page.sidebar.radio(key="page_nav").set_value("回测").run()
+    page.radio(key="bt_view").set_value("查看已发布结果").run()
+    page.button(key="bt_export_zip").click()
+    if interruption == "sidebar":
+        page.sidebar.radio(key="page_nav").set_value("任务列表").run()
+        page.session_state["suggested_result"] = ref.run_id
+        page.sidebar.radio(key="page_nav").set_value("回测").run()
+    else:
+        broken = (tmp_path / "data-products.json" if interruption == "source"
+                  else tmp_path / "backtests" / ref.run_id / "backtest.json")
+        original = broken.read_bytes() if broken.exists() else None
+        broken.write_text("{", encoding="utf-8")
+        page.run()
+        assert page.error and not page.exception
+        if original is None:
+            broken.unlink()
+        else:
+            broken.write_bytes(original)
+        page.session_state["suggested_result"] = ref.run_id
+        page.run()
+    assert not page.exception
+    assert page.selectbox(key="bt_result_select").value == ref.run_id
+    assert not page.get("download_button")
+
+
 def test_comparison_uses_actual_sample(tmp_path):
     a, b = (_publish_fake_backtest(tmp_path, f"synthetic-{suffix}") for suffix in ("a", "b"))
 
@@ -1186,7 +1252,8 @@ def test_copy_definition_preserves_protocol_and_budget(tmp_path):
         copy_backtest_definition(experiments, key, {"protocol.trial_budget.max_runs": 80})
 
 
-def test_backtest_views_restore_draft_and_target_run(tmp_path, monkeypatch):
+@pytest.mark.parametrize("leave_via_sidebar", [False, True])
+def test_backtest_views_restore_draft_and_target_run(tmp_path, monkeypatch, leave_via_sidebar):
     root, snapshot, case = _seed_root(tmp_path)
     experiments = ExperimentStore(root)
     from hetu_quant.ui.backtest_page import _build_definition
@@ -1220,10 +1287,13 @@ def test_backtest_views_restore_draft_and_target_run(tmp_path, monkeypatch):
     assert page.radio(key="bt_view").value == "配置回测"
     assert page.button(key="bt_submit_job").disabled
     page.radio(key="bt_stage").set_value("mechanism").run()
-    page.number_input(key="bt_capital").set_value(54321).run()
     page.selectbox(key="bt_copy_source").set_value(original_id).run()
     fee_key = f"bt_copy::{original_id}::protocol.costs.commission_rate"
-    page.number_input(key=fee_key).set_value(.0017).run()
+    page.number_input(key="bt_capital").set_value(54321)
+    page.number_input(key=fee_key).set_value(.0017)
+    if leave_via_sidebar:
+        page.sidebar.radio(key="page_nav").set_value("任务列表").run()
+        page.sidebar.radio(key="page_nav").set_value("回测").run()
     page.radio(key="bt_view").set_value("查看已发布结果").run()
     assert page.selectbox(key="bt_result_select").value == ref.run_id
     assert {item.label: item.value for item in page.metric} == {

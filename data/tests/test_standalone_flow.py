@@ -128,7 +128,10 @@ import streamlit as st
 from streamlit.testing.v1 import AppTest
 from hetu_data.ui import app as module
 exports = {}
-st.download_button = lambda label, content, **kw: exports.update({kw['key']:content}) or False
+def _cap_dl(label, content, **kw):
+    exports[kw['key']] = content() if callable(content) else content
+    return False
+st.download_button = _cap_dl
 sys.argv = ['app.py','--root',str(Path('store').resolve())]
 app = AppTest.from_file(module.__file__).run()
 app.text_input(key='archive_codes').set_value('SYNTH.SH')

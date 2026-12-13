@@ -12,17 +12,18 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import pandas as pd
+from hetu_data.access import EXPORT_FIELD_KEYS, declared_fields
 from hetu_data.archive import _archive_calendar_market, _query_boolean, _uses_sz_calendar
 from hetu_data.library import (
     _product_read_scope,
     _read_close_attestations,
     _select_revisions,
-    load_library,
+    library_metadata,
     revision_replacements,
     selected_snapshot_assets,
 )
 
-from hetu_quant.backtest_data import _permission_sources, _purpose_allowed
+from hetu_quant.backtest_data import _allows_use, _permission_sources, _purpose_allowed
 from hetu_quant.data import TABLE_SCHEMAS, AccessDenied
 from hetu_quant.models import SnapshotRef
 
@@ -30,6 +31,7 @@ from .core import (
     FactorFacts,
     MissingFact,
     TeachingSource,
+    _daily_window_size,
     field_attribute,
     financial_amount_in_yuan,
     iso_day,
@@ -1250,20 +1252,36 @@ def _attested(rows, columns, proofs, request, *, replacement=False):
 
 def _permission_fields(owner, manifest, table, product_id):
     sources, permission = _permission_sources(owner, manifest, table, product_id)
+    return _declared_fields(owner, product_id, sources, permission)
+
+
+def _declared_fields(owner, product_id, sources, permission):
     policy = owner.product(product_id).get("permission") or {}
-    bounds = [
-        set(value) if isinstance(value, (list, tuple)) else set()
-        for entry in (permission, policy, *sources)
-        if "allowed_fields" in entry
-        for value in (entry["allowed_fields"],)
-    ]
-    return set.intersection(*bounds) if bounds else None
+    return declared_fields((permission, policy, *sources))
+
+
+def _allows_evidence_export(declarations):
+    """Require an export grant and respect every declared operation allowlist."""
+    return any(entry.get("allow_export") is True for entry in declarations) and all(
+        entry.get("allow_export") is not False
+        and (
+            "allowed_operations" not in entry
+            or isinstance(entry["allowed_operations"], (list, tuple)) and "download" in entry["allowed_operations"]
+        )
+        for entry in declarations
+    )
+
+
+def _evidence_export_fields(declarations, read_fields):
+    fields = declared_fields(declarations, EXPORT_FIELD_KEYS)
+    return fields & read_fields if fields is not None and read_fields is not None else fields
 
 
 def product_scope(owner, snapshot, manifest, *, table, product_id, purpose, subjects, start, end, fields):
     """Intersect a selected product's documented scope with a request before reading."""
     try:
-        allowed = _purpose_allowed(owner, manifest, table, product_id, purpose)
+        sources, permission = _permission_sources(owner, manifest, table, product_id)
+        allowed = _allows_use(owner, product_id, purpose, sources, permission)
     except AccessDenied:
         allowed = False
     code_scoped = "code" in TABLE_SCHEMAS[table]["columns"]
@@ -1272,7 +1290,7 @@ def product_scope(owner, snapshot, manifest, *, table, product_id, purpose, subj
     ) if allowed else None
     codes, left, right = scope if scope is not None else ((), start, end)
     if allowed:
-        allowed_fields = _permission_fields(owner, manifest, table, product_id)
+        allowed_fields = _declared_fields(owner, product_id, sources, permission)
         if allowed_fields is not None:
             fields = tuple(field for field in fields if field in allowed_fields)
     del snapshot  # The caller binds the returned scope to the selected asset.
@@ -1439,37 +1457,10 @@ def _daily_records(
     return list(output.values())
 
 
-def _daily_window_size(request):
-    if request.factor_id == "traded_amount":
-        return 1 if request.parameters["mode"] == "daily" else request.parameters["window"]
-    params = request.parameters
-    size = max(
-        (
-            value
-            for key, value in params.items()
-            if type(value) is int and ("window" in key or key in ("skip", "lookback", "short", "long"))
-        ),
-        default=1,
-    )
-    if params.get("exposure_benchmark"):
-        size = max(size, params.get("beta_window", 60))
-    if request.factor_id in (
-        "price_momentum",
-        "absolute_momentum",
-        "risk_adjusted_momentum",
-        "relative_strength",
-        "short_reversal",
-        "etf_dual_momentum",
-    ):
-        size = max(size, params["window"] + params.get("skip", 0))
-    count = size + 1
-    if request.factor_id in ("pair_hedge_beta", "pair_cointegration", "pair_half_life"):
-        count = params["window"]
-    elif request.factor_id == "pair_beta_drift":
-        count = 2 * params["window"]
-    elif request.factor_id == "pair_extreme_spread":
-        count = params["window"] + params["lookback"]
-    return count
+def factor_assets(store, source, table):
+    """Only calendars need the paths and inheritance of the original announcements."""
+    window = (date.min, date.max) if table == "calendar" else None
+    return selected_snapshot_assets(store, source, table, calendar_window=window, for_scope=True)
 
 
 def calendar_market(code):
@@ -1504,6 +1495,8 @@ def read_calendar_product(owner, ref, manifest, product_id, purpose, left, right
     readable = set(scope["fields"]) == set(fields)
     if not scope["allowed"] or not (readable or replacement):
         return []
+    product = owner.product(product_id)
+    markets = (fixed,) if (fixed := product.get("fixed_market")) else tuple(product.get("markets") or ())
     columns = (*fields, "source_ref") if readable else ("date", "source_ref")
     frame = owner.read_range(
         ref, "calendar", codes=(), start=scope["start"], end=scope["end"],
@@ -1521,6 +1514,8 @@ def read_calendar_product(owner, ref, manifest, product_id, purpose, left, right
                 product_id=product_id, source_ref=row.source_ref, snapshot_id=ref.snapshot_id,
                 source_root=str(owner.root.resolve()),
             )
+            if markets:
+                record["_calendar_product_markets"] = markets
             if readable:
                 record["is_trading_day"] = _query_boolean(row.is_trading_day)
             else:
@@ -1540,11 +1535,30 @@ def calendar_records(rows, cutoff, revisions=()):
     return _current_records((row for row in known if not row.get("_restricted_calendar")), cutoff)
 
 
+def local_calendar_rows(store, source, purpose, start, end, cutoff):
+    revisions = (() if isinstance(source, SnapshotRef)
+                 else library_metadata(store, source, table="calendar")["revision_selections"])
+    replacements = revision_replacements(revisions, "calendar")
+    records = [
+        row
+        for owner, ref, manifest in factor_assets(store, source, "calendar")
+        for product in sorted(_permitted_products(owner, manifest, "calendar", purpose))
+        for row in read_calendar_product(
+            owner, ref, manifest, product, purpose, start, end, cutoff,
+            replacement=(str(owner.root.resolve()), ref.snapshot_id, product) in replacements,
+        )
+    ]
+    return calendar_records(records, cutoff, revisions)
+
+
 def calendar_witnesses(rows, market=None, *, calendar_id=None):
     """Pair each day with the original statements applicable to the requested market or calendar."""
     common, shenzhen, market_rows = defaultdict(list), defaultdict(list), defaultdict(list)
     scope = market or calendar_id
     for row in rows:
+        product_markets = row.get("_calendar_product_markets") or ()
+        if scope and product_markets and scope not in product_markets:
+            continue
         if daily_market := row.get("_daily_market"):
             if scope == daily_market:
                 market_rows[row["date"]].append(row)
@@ -1553,6 +1567,10 @@ def calendar_witnesses(rows, market=None, *, calendar_id=None):
         if product_market:
             if scope == product_market:
                 shenzhen[row["date"]].append(row)
+            continue
+        if len(product_markets) == 1:
+            if scope == product_markets[0]:
+                market_rows[row["date"]].append(row)
             continue
         if calendar_id and row.get("calendar_id"):
             if row["calendar_id"] != calendar_id:
@@ -1891,6 +1909,8 @@ def _fields(definition, request=None):
             for child, child_request in dependencies:
                 for table, fields in _fields(child, child_request).items():
                     table_fields[table] = tuple(dict.fromkeys([*table_fields.get(table, ()), *fields]))
+    if request is not None and request.use_previous_session and "market_cap" in table_fields:
+        table_fields.setdefault("calendar", ())
     if "daily_bars" in table_fields:
         table_fields.setdefault("corporate_actions", ("m", "d", "same_share_basis"))
         table_fields.setdefault("action_coverage", ())
@@ -1918,7 +1938,8 @@ def _registered_supplementary_value(owner, table, proof, original):
 
 def paid_registration_scope(owner, ref, product, candidates):
     """Authenticate paid registry rows without handing the underlying fact values to the browser."""
-    permission = _permission_fields(owner, owner.load_manifest(ref), "knowledge_evidence", product)
+    manifest = owner._range_manifest(ref, "knowledge_evidence")
+    permission = _permission_fields(owner, manifest, "knowledge_evidence", product)
     allowed, reasons = [], set()
     verifiable = []
     for proof in candidates.itertuples():
@@ -1964,7 +1985,7 @@ def paid_registration_scope(owner, ref, product, candidates):
 def _supplementary(store, source, definition, fields_by_table):
     """Read additional fields only through verified evidence registered in the selected asset."""
     tables = {}
-    for owner, ref, document in selected_snapshot_assets(store, source, "knowledge_evidence"):
+    for owner, ref, document in factor_assets(store, source, "knowledge_evidence"):
         products = _permitted_products(owner, document, "knowledge_evidence", definition.purpose)
         if not products:
             continue
@@ -2012,7 +2033,7 @@ def _table_products(document, table):
 def _local(store, source, definition, request, label):
     gaps, daily_authorizations = [], []
     proof_denials = defaultdict(set)
-    manifest = None if isinstance(source, SnapshotRef) else load_library(store, source)
+    manifest = None if isinstance(source, SnapshotRef) else library_metadata(store, source)
     daily_revisions = tuple(
         rule for rule in (manifest or {}).get("revision_selections", ()) if rule["table"] == "daily_bars"
     )
@@ -2029,7 +2050,7 @@ def _local(store, source, definition, request, label):
     documents = (
         (store.load_manifest(source),)
         if manifest is None
-        else tuple(item[2] for item in selected_snapshot_assets(store, source, "knowledge_evidence"))
+        else tuple(item[2] for item in factor_assets(store, source, "knowledge_evidence"))
     )
     kinds = {item.get("source", {}).get("data_nature") for document in documents for item in document.get("items", ())}
     if kinds and all(value and "合成" in value for value in kinds):
@@ -2050,7 +2071,7 @@ def _local(store, source, definition, request, label):
     for table in order:
         fields = fields_by_table[table]
         rows = versions.setdefault(table, [])
-        for owner, ref, document in selected_snapshot_assets(store, source, table):
+        for owner, ref, document in factor_assets(store, source, table):
             products = _table_products(document, table)
             if not products:
                 continue
@@ -2191,7 +2212,7 @@ def _local(store, source, definition, request, label):
                 )
     access = {}
     for table in dict.fromkeys([*fields_by_table, "knowledge_evidence"]):
-        for owner, ref, document in selected_snapshot_assets(store, source, table):
+        for owner, ref, document in factor_assets(store, source, table):
             for product_id in sorted(_permitted_products(owner, document, table, definition.purpose)):
                 key = (str(owner.root.resolve()), ref.snapshot_id, table, product_id)
                 access[key] = dict(root=key[0], id=ref.snapshot_id, table=table, product=product_id,
@@ -2453,6 +2474,17 @@ def known_records(facts, table, request, code):
 
 
 def read_facts(store, source, definition, request):
+    if request.archive_replay:
+        from hetu_data.models import LibraryRef
+
+        from .archive_inputs import archive_factor_inputs, archive_supports
+        from .core import close_cutoff, require
+
+        require(isinstance(source, LibraryRef) and archive_supports(definition),
+                "source", "本次档案复算需要选择固定日线库")
+        require(request.cutoff >= close_cutoff(request.trade_date), "cutoff", "复算版本早于观察日收盘")
+        label = dict(nature="本地档案复算", id=source.library_id, archive_replay=True)
+        return archive_factor_inputs(store, source, definition, request, label)
     if isinstance(source, TeachingSource):
         document = teaching_document(source)
         label = dict(nature="离线合成教学", id=source.case_id)

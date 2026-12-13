@@ -92,16 +92,22 @@ def _frozen_after_close(ref):
 
 
 def read_after_close(ref: ResultRef) -> dict:
-    result = _frozen_after_close(ref)
-    inputs = _reopen_target_disclosure(result)
-    _reopen_observations(result)
-    _reopen_revisions(ref, result)
-    _reopen_nature(result, inputs=inputs)
-    _reopen_previous_disclosure(ref, result)
-    result.pop("_signal_basis", None)
-    if result.get("previous"):
-        result["previous"].pop("_signal_basis", None)
-    return result
+    from contextlib import nullcontext
+
+    from hetu_data.library import _open_libraries, library_read_scope
+
+    scope = nullcontext() if _open_libraries.get() is not None else library_read_scope()
+    with scope:
+        result = _frozen_after_close(ref)
+        inputs = _reopen_target_disclosure(result)
+        _reopen_observations(result)
+        _reopen_revisions(ref, result)
+        _reopen_nature(result, inputs=inputs)
+        _reopen_previous_disclosure(ref, result)
+        result.pop("_signal_basis", None)
+        if result.get("previous"):
+            result["previous"].pop("_signal_basis", None)
+        return result
 
 
 _PREVIOUS_LIMIT = "当前权限不许披露上期目标与权重"
@@ -1742,8 +1748,10 @@ def link_after_close_evidence(
             pass
 
 
-def list_after_close_evidence(output_root: Path, publication_id: str) -> list[dict]:
-    original = read_after_close(ResultRef(publication_id, Path(output_root), "complete"))
+def list_after_close_evidence(output_root: Path, publication_id: str, *, publication: dict | None = None) -> list[dict]:
+    original = publication if publication is not None else read_after_close(
+        ResultRef(publication_id, Path(output_root), "complete")
+    )
     if original["target"].get("restricted_reason"):
         return []
     directory = Path(output_root) / "after-close-evidence" / publication_id

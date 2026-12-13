@@ -3,26 +3,40 @@
 import copy
 import inspect
 import json
+import logging
 import math
 import os
 import re
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import asdict, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from functools import cache
 from html import escape
 from importlib.resources import files
 from pathlib import Path
+from threading import Event
 
 import streamlit as st
 from hetu_data.daily_read import pin_daily, read_daily_facts, validate_ref
 from hetu_data.daily_store import daily_state, listed_tables
-from hetu_data.library import selected_snapshot_assets
+from hetu_data.library import library_index_dir, library_read_scope, list_libraries
 from hetu_data.models import DailyRef, LibraryRef, SnapshotRef
+from hetu_data.store import SnapshotTamperedError
 
 from hetu_quant.data import DataStore
 from hetu_quant.factors import FactorRequest, TeachingSource, close_cutoff, compute_factor, list_factors
+from hetu_quant.factors.archive_inputs import (
+    archive_date_index,
+    archive_identity,
+    archive_identity_all,
+    archive_latest_day,
+    archive_supports,
+    select_archive_source,
+)
 from hetu_quant.factors.catalog import get_factor
-from hetu_quant.factors.core import CN, parameter_descriptions
+from hetu_quant.factors.core import CN, parameter_descriptions, validate_parameter_numbers
 from hetu_quant.factors.prices import momentum_window
 from hetu_quant.factors.selftest import read_selftest, replay_request, replay_selftest
 from hetu_quant.factors.sources import (
@@ -30,12 +44,13 @@ from hetu_quant.factors.sources import (
     _permitted_products,
     _public_instant,
     _supplementary,
+    factor_assets,
     read_calendar_product,
     select_versions,
     teaching_document,
 )
 from hetu_quant.factors.workbench import build_trial
-from hetu_quant.factors.workbench_inputs import preview_inputs
+from hetu_quant.factors.workbench_inputs import preview_inputs, preview_session
 from hetu_quant.factors.workbench_reference import latest_reading
 from hetu_quant.factors.workbench_selection import (
     _closed_days,
@@ -47,10 +62,11 @@ from hetu_quant.factors.workbench_selection import (
     resolve_defaults,
     sector_proxy_at,
     sector_proxy_versions,
+    sources_with_factor_access,
 )
 from hetu_quant.ui.factor_attempts import SessionRuns
 from hetu_quant.ui.factor_result_view import render_attempt, render_result
-from hetu_quant.ui.factor_summaries import FACTOR_SUMMARIES
+from hetu_quant.ui.factor_summaries import FACTOR_EXPLANATIONS
 from hetu_quant.ui.submission import bind_click, take_click
 
 _RESEARCH_TOPICS = (
@@ -67,6 +83,11 @@ _POSITION_KEYS = (
     "factor_output_kind", "factor_id", "factor_archived_attempt",
 )
 _FULL_CODE = re.compile(r"[0-9A-Za-z]{1,16}\.(?:SH|SZ|BJ)")
+_DATED_SNAPSHOT = re.compile(r"(?:imp|prep)-(\d{8}T\d{6})-[0-9a-f]{8}")
+_BACKGROUND_LIBRARY_BYTES = 64 * 1024 * 1024
+_DATA_READ_ERRORS = (ValueError, OSError, SnapshotTamperedError)
+_FINDING_INPUT = "正在查找本次试算可用的数据。"
+_NO_VERSION_INPUT = "所选版本没有可用于本次试算的数据。"
 CATALOG_PAGE_SIZE = 8
 DEFAULT_FACTOR_ID = "up_amount_share"
 
@@ -95,11 +116,24 @@ def _daily_ref(store):
 
 
 def _source_choices(store):
-    sources = {_source_key(ref): ref for ref in published_sources(store)}
+    libraries = list_libraries(store, on_unreadable=lambda name, error: None, product_labels=True)
+    sources = {_source_key(ref): ref for ref in published_sources(store, libraries=libraries)}
     ref = _daily_ref(store)
     if ref is not None:
         sources["按日数据"] = ref
-    return sources
+    published = {item["library_id"]: _public_instant(item["created_at"]) for item in libraries}
+    labels = {key: _source_label(ref, published) for key, ref in sources.items()}
+    counts = Counter(labels.values())
+    occurrences = Counter()
+    for key, label in labels.items():
+        if counts[label] > 1:
+            occurrences[label] += 1
+            labels[key] = f"{label} · 第 {occurrences[label]} 份"
+    archive_versions = {
+        item["library_id"] for item in libraries
+        if {"ts_a_daily", "ts_a_daily_day"}.intersection(item["product_ids"])
+    }
+    return sources, labels, published, archive_versions
 
 
 def _daily_root_label(ref):
@@ -107,10 +141,151 @@ def _daily_root_label(ref):
     return f"根 {ref.root_id[:8]}"
 
 
-def _source_label(ref):
+def _source_label(ref, published):
     if isinstance(ref, DailyRef):
-        return f"按日数据 · 序号 {ref.sequence} · {_daily_root_label(ref)}"
-    return f"{'库' if isinstance(ref, LibraryRef) else '快照'} · {_source_key(ref)}"
+        return "按日数据"
+    if isinstance(ref, LibraryRef):
+        stamp = published.get(ref.library_id)
+        return f"{stamp.astimezone(CN):%Y-%m-%d %H:%M:%S} · 数据合集" if stamp else "日期待证 · 数据合集"
+    # 标准快照编号的时分秒是本地入库时间（北京时间），不需要打开快照清单。
+    if match := _DATED_SNAPSHOT.fullmatch(ref.snapshot_id):
+        try:
+            stamp = datetime.strptime(match[1], "%Y%m%dT%H%M%S")
+        except ValueError:
+            pass
+        else:
+            return f"{stamp:%Y-%m-%d %H:%M:%S} · 独立快照"
+    return "日期待证 · 独立快照"
+
+
+def _needs_source_access_check(store, sources):
+    if len(sources) > 128:
+        return True
+    for source in sources:
+        if isinstance(source, LibraryRef):
+            try:
+                path = store.root / "libraries" / source.library_id / "manifest.json"
+                if path.stat().st_size >= _BACKGROUND_LIBRARY_BYTES:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _check_source_access(store, sources):
+    state = st.session_state
+    previous = state.get("factor_source_access")
+    if previous is not None and not previous[1].done():
+        if previous[0] != sources:
+            previous[2].set()
+        return previous[1]
+    if previous is not None and previous[0] == sources and not previous[2].is_set():
+        return previous[1]
+    # Keep a single read-only check in flight per session. This is independent of
+    # explicit trial attempts and does not load or compute any factor values.
+    cancelled = Event()
+    with_nonblocking = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hetu-source")
+    try:
+        # Only pass the directory across threads. Each worker owns its read and permission checks.
+        check = library_read_scope(index_dir=library_index_dir())(sources_with_factor_access)
+        future = with_nonblocking.submit(check, store, sources, cancelled=cancelled.is_set)
+    finally:
+        with_nonblocking.shutdown(wait=False)
+    state["factor_source_access"] = (sources, future, cancelled)
+    return future
+
+
+@st.fragment(run_every=0.5)
+def _render_source_check(future):
+    if future.done():
+        st.rerun()
+    st.info(_FINDING_INPUT)
+
+
+def _archive_select_observation(store, candidates, factor_id, subjects, now, *, manual_day=None, parameters=None):
+    """Resolve the best archive library and observation date without blocking on large manifests."""
+    if not candidates:
+        return None, None, None, None, None
+    if len(candidates) == 1 and manual_day is None:
+        key, source, cutoff = candidates[0]
+        day, future = _archive_observation(store, source, factor_id, subjects, cutoff, now)
+        return key, source, cutoff, day, future
+    ordered = tuple(sorted(candidates, key=lambda item: item[2], reverse=True))
+    needs_async = any(_needs_source_access_check(store, (source,)) for _, source, _ in ordered)
+    if needs_async:
+        state = st.session_state
+        stamps = []
+        for _, source, _ in ordered:
+            try:
+                st_info = (store.root / "libraries" / source.library_id / "manifest.json").stat()
+                stamps.append((source.library_id, st_info.st_dev, st_info.st_ino, st_info.st_size, st_info.st_mtime_ns))
+            except OSError:
+                stamps.append((source.library_id, None))
+        cache_key = (
+            tuple((key, source, cutoff) for key, source, cutoff in ordered),
+            factor_id,
+            tuple(subjects),
+            manual_day,
+            json.dumps(parameters or {}, sort_keys=True),
+            tuple(stamps),
+        )
+        previous = state.get("factor_archive_selection")
+        if previous and not previous[1].done():
+            return None, None, None, None, previous[1]
+        if not previous or previous[0] != cache_key:
+            pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hetu-archive-select")
+            try:
+                run_select = library_read_scope(index_dir=library_index_dir())(select_archive_source)
+                future = pool.submit(
+                    run_select, store, ordered, factor_id, subjects, now,
+                    manual_day=manual_day, parameters=parameters,
+                )
+            finally:
+                pool.shutdown(wait=False)
+            state["factor_archive_selection"] = (cache_key, future)
+            return None, None, None, None, future
+        try:
+            chosen_key, chosen_ref, chosen_cutoff, chosen_day = previous[1].result()
+        except _DATA_READ_ERRORS:
+            state.pop("factor_archive_selection", None)
+            raise
+        return chosen_key, chosen_ref, chosen_cutoff, chosen_day, None
+    chosen_key, chosen_ref, chosen_cutoff, chosen_day = select_archive_source(
+        store, ordered, factor_id, subjects, now, manual_day=manual_day, parameters=parameters,
+    )
+    return chosen_key, chosen_ref, chosen_cutoff, chosen_day, None
+
+
+def _archive_observation(store, source, factor_id, subjects, cutoff, now):
+    """Parse a large index off the UI thread; recheck grants and rows on every render."""
+    limit = min(now, cutoff).astimezone(CN)
+    end = limit.date()
+    if limit < close_cutoff(end):
+        end -= timedelta(days=1)
+    index = None
+    if _needs_source_access_check(store, (source,)):
+        state = st.session_state
+        stamp = (store.root / "libraries" / source.library_id / "manifest.json").stat()
+        key = (source, subjects, end, stamp.st_dev, stamp.st_ino, stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns)
+        previous = state.get("factor_archive_index")
+        if previous and not previous[1].done():
+            return None, previous[1]
+        if not previous or previous[0] != key:
+            pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hetu-archive-index")
+            try:
+                read_index = library_read_scope(index_dir=library_index_dir())(archive_date_index)
+                future = pool.submit(read_index, store, source, subjects, end)
+            finally:
+                pool.shutdown(wait=False)
+            state["factor_archive_index"] = (key, future)
+            return None, future
+        try:
+            index = previous[1].result()
+        except _DATA_READ_ERRORS:
+            state.pop("factor_archive_index", None)
+            raise
+    request = FactorRequest(factor_id, subjects, end, cutoff, {}, archive_replay=True)
+    return archive_latest_day(store, source, request, index=index), None
 
 
 def _request_kind(definition):
@@ -145,18 +320,13 @@ def _request_availability(selection, day):
         return "所需资料受限"
     if any(gap.get("conflict") for gap in selection.gaps):
         return "原件冲突，请手选来源"
+    if selection.day is None and any(gap.get("field") == "calendar" for gap in selection.gaps):
+        return "交易日历待证"
     return "待计算核对"
 
 
 def _catalog_description(item):
-    if summary := FACTOR_SUMMARIES.get(item.factor_id):
-        return summary
-    card = files("hetu_quant.factors").joinpath("cards", f"{item.factor_id}.md").read_text(encoding="utf-8")
-    introduction = card.partition("## 介绍")[2].partition("\n")[2].strip()
-    first = next((line.strip() for line in introduction.splitlines() if line.strip() and not line.startswith("#")), "")
-    if first:
-        return first.partition("。")[0].partition("；")[0] + "。"
-    return f"按选定观察日计算{item.name}。"
+    return FACTOR_EXPLANATIONS[item.factor_id][0]
 
 
 def _clear_filters():
@@ -286,17 +456,37 @@ def _touch(factor_id):
     st.session_state[f"factor_draft_touched_{factor_id}"] = True
 
 
+def _parameter_updates(raw):
+    updates = json.loads(raw or "")
+    if not isinstance(updates, dict):
+        raise ValueError("计算参数须为 JSON 对象")
+    validate_parameter_numbers(updates)
+    return updates
+
+
 def _set_parameter(raw_key, path, widget_key, factor_id):
-    parameters = {**get_factor(factor_id).defaults, **json.loads(st.session_state[raw_key])}
-    parameters = json.loads(_dump(parameters))
+    state = st.session_state
+    if widget_key not in state:
+        return
+    try:
+        updates = _parameter_updates(state.get(raw_key))
+    except ValueError:
+        # 同轮高级编辑可能尚未解析成功，保留原文供用户修正。
+        return
+    parameters = {**copy.deepcopy(get_factor(factor_id).defaults), **updates}
     target = parameters
     for key in path[:-1]:
-        target = target[key]
-    target[path[-1]] = st.session_state[widget_key]
+        target = target.get(key)
+        if not isinstance(target, dict):
+            return
+    if len(path) > 1 and path[-1] not in target:
+        return
+    value = state[widget_key]
+    target[path[-1]] = value
     if len(path) == 1 and path[0] in _ROLE_PARAMETERS:
-        roles = dict(st.session_state.get(f"factor_bound_roles_{factor_id}") or {})
-        roles[path[0]] = st.session_state[widget_key]
-        st.session_state[f"factor_bound_roles_{factor_id}"] = roles
+        roles = dict(state.get(f"factor_bound_roles_{factor_id}") or {})
+        roles[path[0]] = value
+        state[f"factor_bound_roles_{factor_id}"] = roles
     _touch(factor_id)
     if factor_id == "robust_cross_section_z" and path == ("mode",) and parameters["component"] == "traded_amount":
         nested = parameters.get("component_parameters", {})
@@ -304,7 +494,7 @@ def _set_parameter(raw_key, path, widget_key, factor_id):
             parameters["component_parameters"] = {
                 **get_factor("traded_amount").defaults, **nested, "mode": parameters["mode"],
             }
-    st.session_state[raw_key] = _dump(parameters)
+    state[raw_key] = _dump(parameters)
 
 
 def _parameter_label(spec):
@@ -312,11 +502,13 @@ def _parameter_label(spec):
     return label + (f"（{unit}）" if unit and unit not in label else "")
 
 
-def _parameter_control(raw_key, path, value, label, *, factor_id, choices=(), minimum=None, help_text=None):
+def _parameter_control(raw_key, path, value, label, *, factor_id, choices=(), minimum=None, help_text=None,
+                       disabled=False):
     widget_key = f"{raw_key.replace('factor_parameters_', 'factor_param_').split('_默认')[0]}_{'.'.join(path)}"
     st.session_state[widget_key] = value
     options = dict(
         key=widget_key, on_change=_set_parameter, args=(raw_key, path, widget_key, factor_id), help=help_text,
+        disabled=disabled,
     )
     if choices and value in choices:
         st.selectbox(label, choices, **options)
@@ -324,7 +516,11 @@ def _parameter_control(raw_key, path, value, label, *, factor_id, choices=(), mi
         st.checkbox(label, **options)
     elif type(value) in (int, float):
         lower = type(value)(minimum) if minimum is not None else None
-        if type(value) is int and lower is None and len(path) > 1:
+        if type(value) is int and abs(value) > 2**53 - 1:
+            # 浏览器数字控件不能无损表示此整数。保留 JSON 原文，普通控件仍允许直接纠正。
+            st.session_state[widget_key] = None
+            options.update(value=None, step=1, placeholder="超出控件范围，请重新输入")
+        elif type(value) is int and lower is None and len(path) > 1:
             # Without a bound or step, Streamlit uses a float widget even for an integer draft.
             options["step"] = 1
         elif type(value) is float and path[-1] == "epsilon":
@@ -345,20 +541,14 @@ def _role_names(definition):
     return tuple(key for key in _ROLE_PARAMETERS if key in names)
 
 
-def _empty_roles(definition):
-    return {key: "" for key in _role_names(definition)}
-
-
 def _project_roles(definition, raw_key):
     """把已确认的角色写回当前预设的参数，切换预设或恢复默认都不丢绑定。"""
     factor_id = definition.factor_id
     preset = raw_key.rsplit("_", 1)[-1]
     try:
-        parameters = json.loads(st.session_state.get(raw_key, _dump(definition.presets.get(preset, {}))))
-    except (ValueError, TypeError):
-        parameters = dict(definition.presets.get(preset, {}))
-    if not isinstance(parameters, dict):
-        parameters = {}
+        parameters = _parameter_updates(st.session_state.get(raw_key, _dump(definition.presets.get(preset, {}))))
+    except ValueError:
+        return
     roles = st.session_state.get(f"factor_bound_roles_{factor_id}") or {}
     for key in _role_names(definition):
         if key in roles:
@@ -528,33 +718,31 @@ def _preset_changed(definition):
         _project_roles(definition, raw_key)
     if factor_id in MOMENTUM_PRICE_FACTORS:
         try:
-            parameters = json.loads(st.session_state.get(raw_key, "{}") or "")
+            parameters = _parameter_updates(st.session_state.get(raw_key, "{}"))
         except ValueError:
             parameters = {}
-        if isinstance(parameters, dict) and parameters.get("months") and parameters.get("skip") != 0:
+        if parameters.get("months") and parameters.get("skip") != 0:
             st.session_state[raw_key] = _dump(dict(parameters, skip=0))
     _touch(factor_id)
 
 
-def _advanced_changed(definition):
+def _advanced_changed(definition, raw_key):
     """高级 JSON 明确修改角色键时视为已确认绑定；自然月强制 skip=0。"""
     factor_id = definition.factor_id
-    preset = st.session_state.get(f"factor_preset_{factor_id}", "默认")
-    raw_key = f"factor_parameters_{factor_id}_{preset}"
     try:
-        updates = json.loads(st.session_state.get(raw_key, "{}") or "")
+        updates = _parameter_updates(st.session_state.get(raw_key))
     except ValueError:
-        return
-    if not isinstance(updates, dict):
+        _touch(factor_id)
         return
     if factor_id in MOMENTUM_PRICE_FACTORS and updates.get("months"):
         updates["skip"] = 0
     roles = dict(st.session_state.get(f"factor_bound_roles_{factor_id}") or {})
     for key in _role_names(definition):
-        if key in updates:
+        # 非文本仅作为待修正的 JSON 草稿保留，不能覆盖上次绑定或随预设传给别的因子。
+        if isinstance(updates.get(key), str):
             roles[key] = updates[key]
     st.session_state[f"factor_bound_roles_{factor_id}"] = roles
-    if "benchmark" in updates:
+    if isinstance(updates.get("benchmark"), str):
         st.session_state[f"factor_imported_benchmark_{factor_id}"] = updates["benchmark"]
     st.session_state[raw_key] = _dump(updates)
     _touch(factor_id)
@@ -589,13 +777,14 @@ def _preview_days(store, source, day, cutoff, subjects, sample=None):
             days = sorted({str(item) for item in rows.loc[rows["is_trading_day"].eq(True), "date"]})
             return days, [], None
         closed, pending = _closed_days(store, source, cutoff, day, (code,), closed_only=False)
-    except (ValueError, OSError, PermissionError) as error:
+    except _DATA_READ_ERRORS as error:
         return [], [], f"无法读取有据交易日历：{error}"
     return sorted(closed.get(code, ())), pending, None
 
 
 def _compute_trial(trial, root):
-    return compute_factor(DataStore(root), trial.source, trial.request)
+    request = replace(trial.request, use_previous_session=not isinstance(trial.source, TeachingSource))
+    return compute_factor(DataStore(root), trial.source, request)
 
 
 _BOUND_KEYS = "factor_bound_click_keys"
@@ -647,7 +836,7 @@ def _daily_version_offer(store, trial, container):
         )
         try:
             preview = preview_inputs(store, replace(trial, source=newest))
-        except (ValueError, OSError, PermissionError) as error:
+        except _DATA_READ_ERRORS as error:
             st.caption(f"无法按原检查能力核对序号 {newest.sequence}：{error}")
         else:
             for check in preview.checks:
@@ -669,7 +858,7 @@ def _daily_version_offer(store, trial, container):
         )
 
 
-def _run_controls(store, trial, can_submit, actions, bound=None):
+def _run_controls(store, trial, can_submit, actions, bound=None, *, input_notice=None):
     state = st.session_state
     bound = bound or {}
     if "factor_runs" not in state:
@@ -691,7 +880,7 @@ def _run_controls(store, trial, can_submit, actions, bound=None):
                 return False
         try:
             permitted = preview_inputs(store, query).can_submit
-        except (ValueError, OSError, PermissionError):
+        except _DATA_READ_ERRORS:
             permitted = False
         if not permitted:
             st.warning("当前许可或发布已变更，请检查所选输入。")
@@ -699,11 +888,12 @@ def _run_controls(store, trial, can_submit, actions, bound=None):
         root = store.root.resolve()
         registered = tuple(runs.attempts.values())
 
+        @library_read_scope(index_dir=library_index_dir())
         def compute(frozen):
             result = _compute_trial(frozen, root)
             # 最近可算在同一次显式尝试内核算，不新增尝试；失败与重试仍走原请求。
             reference, note = latest_reading(
-                store, frozen, result, registered=registered,
+                store, frozen.for_result(result), result, registered=registered,
                 compute=lambda candidate: _compute_trial(candidate, root),
             )
             return result, reference, note
@@ -734,15 +924,16 @@ def _run_controls(store, trial, can_submit, actions, bound=None):
 
     draft_factor = state.get("factor_draft_id")
     example_open = bool(draft_factor) and _example_open(draft_factor)
+    compute_key = f"factor_compute_{draft_factor}_{'example' if example_open else 'research'}"
     compute_disabled = trial is None or not can_submit or runs.active_id is not None
     if trial is not None:
         _daily_version_offer(store, trial, actions)
-    actions.button(
+    actions.container(key="factor_compute").button(
         "复算示例" if example_open else "计算因子",
-        key="factor_compute", type="primary", width="stretch", disabled=compute_disabled,
-        on_click=_bind_click, args=("factor_compute", trial),
+        key=compute_key, type="primary", width="stretch", disabled=compute_disabled,
+        on_click=_bind_click, args=(compute_key, trial),
     )
-    bound_trial = bound.get("factor_compute")
+    bound_trial = bound.get(compute_key)
     if bound_trial is not None:
         # 点击后的重绘：先取走点击，再比对本次渲染的有效条件；不一致即丢弃本次动作。
         if trial is None or trial != bound_trial:
@@ -758,7 +949,11 @@ def _run_controls(store, trial, can_submit, actions, bound=None):
             changed = trial is not None and any(
                 item.trial.factor_id == trial.factor_id for item in runs.attempts.values()
             )
-            if trial is None:
+            if input_notice == _FINDING_INPUT:
+                st.caption(input_notice)
+            elif input_notice is not None:
+                st.warning(input_notice)
+            elif trial is None:
                 st.caption("请先核对试算配置。")
             elif example_open:
                 st.caption(
@@ -771,7 +966,7 @@ def _run_controls(store, trial, can_submit, actions, bound=None):
             state["factor_last_completed"] = attempt.id
             # 窄屏计算完成后定位本次结果；非窄屏由前端钩子跳过。
             state["factor_scroll_target"] = "result"
-        render_attempt(store, attempt, meaning=_catalog_description(get_factor(attempt.trial.factor_id)))
+        render_attempt(store, attempt)
         if isinstance(attempt.trial.source, TeachingSource):
             st.caption("本次结果来自离线合成示例 · 仅用于复算示例，不是本地证券读数。")
     elif attempt.state == "failed":
@@ -814,10 +1009,7 @@ def _run_controls(store, trial, can_submit, actions, bound=None):
             if chosen:
                 archived = runs.attempts[chosen]
                 if archived.result is not None:
-                    render_attempt(
-                        store, archived, archive=True,
-                        meaning=_catalog_description(get_factor(archived.trial.factor_id)),
-                    )
+                    render_attempt(store, archived, archive=True)
                 else:
                     failed_attempt(archived, archived=True)
 
@@ -825,7 +1017,7 @@ def _run_controls(store, trial, can_submit, actions, bound=None):
 def _draft_keys(factor_id):
     return (
         f"factor_source_{factor_id}", f"factor_source_manual_{factor_id}",
-        f"factor_teaching_loaded_{factor_id}",
+        f"factor_teaching_loaded_{factor_id}", f"factor_archive_replay_{factor_id}",
         f"factor_date_{factor_id}", f"factor_date_manual_{factor_id}",
         f"factor_cutoff_{factor_id}", f"factor_cutoff_manual_{factor_id}",
         f"factor_subjects_{factor_id}", f"factor_role_{factor_id}_0", f"factor_role_{factor_id}_1",
@@ -842,6 +1034,24 @@ def _capture_draft(factor_id):
         key: copy.deepcopy(value) for key, value in state.items()
         if key in _draft_keys(factor_id) or key.startswith(prefix)
     }
+
+
+def _record_draft(factor_id):
+    draft = _capture_draft(factor_id)
+    state = st.session_state
+    if state.get(f"factor_draft_touched_{factor_id}") and not _example_open(factor_id):
+        state.setdefault("factor_drafts", {})[factor_id] = draft
+    return draft
+
+
+def save_factor_draft():
+    """离开因子页前把本轮控件编辑保存到原因子，保留原返回位置。"""
+    state = st.session_state
+    _take_bound_clicks()
+    if factor_id := state.get("factor_draft_id"):
+        position = {key: value for key, value in state.get("factor_return_state", {}).items()
+                    if key in _POSITION_KEYS}
+        state["factor_return_state"] = {**position, **_record_draft(factor_id)}
 
 
 def _clear_example_residue(factor_id):
@@ -1018,18 +1228,11 @@ def _mark_manual(factor_id, field):
 def _source_changed(definition):
     factor_id = definition.factor_id
     value = st.session_state.get(f"factor_source_{factor_id}")
-    st.session_state[f"factor_source_manual_{factor_id}"] = True
+    st.session_state[f"factor_source_manual_{factor_id}"] = value != "请选择来源"
     st.session_state.pop(f"factor_incoming_codes_{factor_id}", None)
-    if value == "请选择来源":
-        st.session_state[f"factor_source_manual_{factor_id}"] = False
-        return
+    # 保留用户编辑，换源后由表单按新发布和截止重新确认对象与基准。
     st.session_state[f"factor_teaching_loaded_{factor_id}"] = False
-    roles = _empty_roles(definition)
-    st.session_state[f"factor_bound_roles_{factor_id}"] = roles
-    preset = st.session_state.get(f"factor_preset_{factor_id}", "默认")
-    raw_key = f"factor_parameters_{factor_id}_{preset}"
-    if raw_key in st.session_state:
-        _project_roles(definition, raw_key)
+    st.session_state.pop(f"factor_browse_context_{factor_id}", None)
     _touch(factor_id)
 
 
@@ -1071,7 +1274,7 @@ def _identity_evidence(store, sources, definition, code, cutoff):
                 store, source, (code,), ("close_raw", "amount_cny", "open_raw"), date.min, end,
             )
             indexes = select_versions(_index_rows(store, source, (code,), date.min, end), cutoff, table="index_bars")
-        except (ValueError, OSError, PermissionError):
+        except _DATA_READ_ERRORS:
             rows, proofs_at, indexes = {}, {}, []
         if any(_row_provable(proofs_at, key, cutoff) for key in rows if key[0] == code) or any(
             row.get("return_basis") in ("price", "price_return") for row in indexes
@@ -1099,7 +1302,7 @@ def _identity_evidence(store, sources, definition, code, cutoff):
                     )
                 identity_fields.pop("sector_proxies", None)
             tables = _supplementary(store, source, definition, identity_fields)
-        except (ValueError, OSError, PermissionError):
+        except _DATA_READ_ERRORS:
             continue
         for table_rows in tables.values():
             for row in table_rows:
@@ -1119,7 +1322,7 @@ def _identity_evidence(store, sources, definition, code, cutoff):
 def _identity_search(store, sources, definition, needle, *, day, cutoff):
     try:
         candidates = match_objects(store, sources, needle, day=day, cutoff=cutoff)
-    except (ValueError, OSError, PermissionError) as error:
+    except _DATA_READ_ERRORS as error:
         return None, [], f"无法读取本地对象登记：{error}"
     exact = [item for item in candidates if item["exact"]]
     if len(exact) == 1:
@@ -1128,7 +1331,7 @@ def _identity_search(store, sources, definition, needle, *, day, cutoff):
         return None, candidates, "ambiguous"
     try:
         evidence = _identity_evidence(store, sources, definition, needle.strip(), cutoff)
-    except (ValueError, OSError, PermissionError) as error:
+    except _DATA_READ_ERRORS as error:
         return None, [], f"无法读取本地对象登记：{error}"
     if evidence:
         return evidence, [evidence], None
@@ -1186,7 +1389,7 @@ def _calendar_days(store, source, cutoff, sample=None):
             if row.get("is_trading_day") in (True, "True", "true", 1)
         )
     days = set()
-    for owner, ref, manifest in selected_snapshot_assets(store, source, "calendar"):
+    for owner, ref, manifest in factor_assets(store, source, "calendar"):
         for product in sorted(_permitted_products(owner, manifest, "calendar", "factor_calculation")):
             rows = read_calendar_product(
                 owner, ref, manifest, product, "factor_calculation", date.min, cutoff.date(), cutoff,
@@ -1205,7 +1408,7 @@ def _price_subject(store, definition, source, code, day, cutoff, parameters):
     try:
         request = FactorRequest(definition.factor_id, (code,), day, cutoff, dict(parameters))
         proxy = sector_proxy_at(sector_proxy_versions(store, source, definition), request, code)
-    except (ValueError, OSError, PermissionError):
+    except _DATA_READ_ERRORS:
         return code
     if proxy and proxy.get("kind") in ("etf", "index") and proxy.get("symbol"):
         return proxy["symbol"]
@@ -1258,17 +1461,30 @@ def _momentum_hint(store, definition, source, day, parameters, sample=None, *, c
 def _parameter_hint(definition, parameters):
     if definition.factor_id == "up_amount_share":
         window_value = parameters.get("window", 0)
+        if type(window_value) is not int or window_value < 1:
+            return
         st.caption(
             f"统计最近 {window_value} 个交易日；判断 {window_value} 次涨跌需要 {window_value + 1} 个可比收盘，"
             "平盘成交额计入分母。"
         )
 
 
+def _confirmed_subjects(results):
+    """所有来源均按已解析的代码检查重复，别名和完整代码指向同一对象。"""
+    problems = [item["problem"] for item in results if item["problem"]]
+    codes = [item["candidate"]["code"] for item in results if item["candidate"]]
+    duplicates = [code for code, count in Counter(codes).items() if count > 1]
+    if duplicates:
+        problems.append("duplicate")
+    subjects = tuple(codes) if not problems and len(codes) == len(results) else ()
+    return subjects, problems, duplicates
+
+
 def _form(store, definition):
     state = st.session_state
     factor_id = definition.factor_id
     sample = teaching_document(TeachingSource(definition.example_id))
-    local = _source_choices(store)
+    local, source_labels, published, archive_versions = _source_choices(store)
     choices = {"教学样例": TeachingSource(definition.example_id), **local}
     st.subheader("试算配置", anchor="factor-configuration")
 
@@ -1328,6 +1544,35 @@ def _form(store, definition):
             st.caption(f"凭据登记 {context['record_key']}")
 
     example_open = _example_open(factor_id)
+    archive_replay = False
+    archive_cutoff = None
+    archive_candidates = ()
+    if published and not teaching and archive_supports(definition):
+        archive_key = f"factor_archive_replay_{factor_id}"
+        archive_toggle = f"factor_archive_toggle_{factor_id}"
+        archive_allowed = not source_manual or published.get(requested_source) is not None
+        if not archive_allowed:
+            # A fixed snapshot or daily reference cannot be replayed through an unrelated library.
+            state.pop(archive_toggle, None)
+        archive_default = archive_versions and (not source_manual or requested_source in archive_versions)
+        archive_replay = st.toggle(
+            "使用已入库日线复算", value=archive_allowed and bool(state.get(archive_key, archive_default)),
+            key=archive_toggle, disabled=not archive_allowed, on_change=_touch, args=(factor_id,),
+            help="档案复算适用于有发布日期的数据合集。独立快照和按日数据沿用当前所选版本及信息截止。",
+        )
+        state[archive_key] = archive_replay
+        if archive_replay:
+            local = {key: ref for key, ref in local.items() if published.get(key)}
+            if source_manual:
+                selected_ref = local.get(requested_source)
+                if selected_ref is not None:
+                    archive_candidates = ((requested_source, selected_ref, published[requested_source]),)
+            elif local:
+                ordered = sorted(local, key=published.__getitem__, reverse=True)
+                archive_candidates = tuple((key, local[key], published[key]) for key in ordered)
+                if len(archive_candidates) == 1:
+                    state[f"factor_source_{factor_id}"] = archive_candidates[0][0]
+            archive_cutoff = published.get(state.get(f"factor_source_{factor_id}"))
     example_subjects = tuple(str(code) for code in sample.get("subjects") or ())
     role_inputs = []
     if example_open:
@@ -1377,9 +1622,8 @@ def _form(store, definition):
         manual_cutoff = datetime.combine(cutoff_day, manual_cutoff_time, CN)
     elif manual_day is not None:
         manual_cutoff = close_cutoff(manual_day)
-    search_day = manual_day
     search_cutoff = min(now, manual_cutoff) if manual_cutoff is not None else now
-    if source_unavailable:
+    if source_unavailable or archive_replay:
         search_sources = ()
     elif source_manual and isinstance(source_ref, (SnapshotRef, LibraryRef)):
         search_sources = (source_ref,)
@@ -1388,15 +1632,84 @@ def _form(store, definition):
     else:
         search_sources = tuple(ref for ref in local.values() if not isinstance(ref, DailyRef))
 
+    source_check = None
+    access_error = None
+    has_input = any(text for _, _, text in role_inputs) or bool(roles.get("benchmark"))
+    if not teaching and has_input and _needs_source_access_check(store, search_sources):
+        future = _check_source_access(store, search_sources)
+        bound_sources, _, cancelled = state["factor_source_access"]
+        if bound_sources != search_sources or cancelled.is_set() or not future.done():
+            source_check = future
+        else:
+            try:
+                eligible, unavailable = future.result()
+            except Exception:
+                logging.getLogger(__name__).exception("Failed to check local factor source access")
+                access_error = "本地数据查找失败，请重试。"
+            else:
+                search_sources = eligible
+                if not eligible:
+                    if unavailable:
+                        access_error = (
+                            "无法读取所选数据版本。" if source_manual else
+                            "部分本地版本无法读取，其余版本没有可用于本次试算的数据。"
+                        )
+                    elif source_manual:
+                        access_error = _NO_VERSION_INPUT
+                    else:
+                        access_error = f"已检查 {len(bound_sources):,} 个本地版本，未找到可用于本次试算的数据。"
+    elif previous := state.get("factor_source_access"):
+        if not previous[1].done():
+            previous[2].set()
+    checking_source = source_check is not None or access_error is not None
+
     identity_cache = {}
 
-    def search_identity(token, *, day, cutoff):
+    @cache
+    def provisional_identity_day():
+        if manual_day is not None:
+            return manual_day
+        latest = None
+        calendar_error = None
+        for candidate_source in search_sources:
+            try:
+                days = _calendar_days(store, candidate_source, now)
+            except _DATA_READ_ERRORS as error:
+                calendar_error = error
+                continue
+            if days:
+                newest = date.fromisoformat(days[-1])
+                latest = max(latest, newest) if latest else newest
+        if calendar_error is not None:
+            st.caption(f"无法读取有据交易日历：{calendar_error}")
+        return latest or now.date()
+
+    def search_identity(token):
+        if archive_replay:
+            pairs = tuple((ref, cutoff) for _, ref, cutoff in archive_candidates)
+            lookup_day = manual_day if date_manual else None
+            key = (pairs, token, lookup_day)
+            if key not in identity_cache:
+                try:
+                    candidates = archive_identity_all(store, pairs, token, day=lookup_day) if pairs else []
+                except _DATA_READ_ERRORS:
+                    return None, [], "无法核对该版本的对象登记，请恢复原件或更换本地数据版本。"
+                exact = [item for item in candidates if item["exact"]]
+                if len(exact) == 1:
+                    identity_cache[key] = (exact[0], candidates, None)
+                else:
+                    identity_cache[key] = (None, candidates, "ambiguous" if candidates else "unknown")
+            return identity_cache[key]
+        day, cutoff = manual_day, search_cutoff
+        if _FULL_CODE.fullmatch(token.strip()):
+            day = provisional_identity_day()
+            cutoff = manual_cutoff or min(now, close_cutoff(day))
         if source_manual and isinstance(source_ref, DailyRef):
             key = (source_ref, token, cutoff)
             if key not in identity_cache:
                 try:
                     match = _daily_identity(store, source_ref, definition, token, cutoff)
-                except (ValueError, OSError, PermissionError) as error:
+                except _DATA_READ_ERRORS as error:
                     identity_cache[key] = (None, [], f"无法读取本地对象登记：{error}")
                 else:
                     identity_cache[key] = (match, [match] if match else [], None if match else "unknown")
@@ -1425,22 +1738,6 @@ def _form(store, definition):
             state.pop(f"factor_incoming_codes_{factor_id}", None)
             incoming_codes = ()
 
-    provisional_day = manual_day
-    calendar_error = None
-    if provisional_day is None:
-        latest = None
-        for candidate_source in search_sources:
-            try:
-                days = _calendar_days(store, candidate_source, now)
-            except (ValueError, OSError, PermissionError) as error:
-                calendar_error = error
-                days = []
-            if days:
-                latest = max(latest, date.fromisoformat(days[-1])) if latest else date.fromisoformat(days[-1])
-        provisional_day = latest or now.date()
-    if calendar_error is not None:
-        st.caption(f"无法读取有据交易日历：{calendar_error}")
-
     benchmark_text = ""
     benchmark_candidate = None
     benchmark_problem = None
@@ -1450,28 +1747,26 @@ def _form(store, definition):
         if preset_value not in definition.presets:
             preset_value = "默认"
         try:
-            stored_parameters = json.loads(
+            stored_parameters = _parameter_updates(
                 state.get(f"factor_parameters_{factor_id}_{preset_value}", "{}")
             )
         except (ValueError, AttributeError):
             stored_parameters = {}
-        if not isinstance(stored_parameters, dict):
-            stored_parameters = {}
-        for key in _role_names(definition):
-            if key in stored_parameters:
-                roles[key] = stored_parameters[key]
-        state[f"factor_bound_roles_{factor_id}"] = roles
-        raw_benchmark = roles.get("benchmark", state.get(benchmark_key, ""))
+            # 不让自动确认上一次的基准改写用户尚待修正的高级参数。
+            benchmark_problem = "invalid"
+        raw_benchmark = stored_parameters.get("benchmark", roles.get("benchmark", ""))
+        if not isinstance(raw_benchmark, str):
+            # 高级参数中的错误值留在原文；不要把它当作已确认的证券代码或送入文本控件。
+            benchmark_problem = "invalid"
+            st.error("参数错误 · benchmark 基准代码或名称须为文本。")
+            raw_benchmark = ""
+        else:
+            roles["benchmark"] = raw_benchmark
         if state.get(benchmark_key) != raw_benchmark:
             state[benchmark_key] = raw_benchmark
-        benchmark_text = (state.get(benchmark_key, "") or "").strip()
-        if not teaching and not source_unavailable and benchmark_text:
-            code_input = bool(_FULL_CODE.fullmatch(benchmark_text))
-            candidate, candidates, problem = search_identity(
-                benchmark_text,
-                day=provisional_day if code_input else search_day,
-                cutoff=(manual_cutoff or min(now, close_cutoff(provisional_day))) if code_input else search_cutoff,
-            )
+        benchmark_text = raw_benchmark.strip()
+        if not teaching and not source_unavailable and not checking_source and benchmark_text and not benchmark_problem:
+            candidate, candidates, problem = search_identity(benchmark_text)
             if candidate is not None:
                 benchmark_candidate = candidate
                 state[benchmark_key] = candidate["code"]
@@ -1491,7 +1786,7 @@ def _form(store, definition):
             )
 
     results = []
-    if source_unavailable:
+    if source_unavailable or checking_source:
         problems = ["source"]
     elif teaching:
         problems = []
@@ -1513,12 +1808,7 @@ def _form(store, definition):
                 ))
                 continue
             # 完整代码可由业务事实或公告证明；手选日期或截止只约束名称复核。
-            code_input = bool(_FULL_CODE.fullmatch(token.strip()))
-            candidate, candidates, problem = search_identity(
-                token,
-                day=provisional_day if code_input else search_day,
-                cutoff=(manual_cutoff or min(now, close_cutoff(provisional_day))) if code_input else search_cutoff,
-            )
+            candidate, candidates, problem = search_identity(token)
             results.append(dict(token=token, index=index, candidate=candidate, candidates=candidates, problem=problem))
         problems = [item["problem"] for item in results if item["problem"]]
 
@@ -1539,11 +1829,7 @@ def _form(store, definition):
             item["candidate"] = options[selected]
             item["problem"] = None
 
-    problems = [item["problem"] for item in results if item["problem"]]
-    canonical_subjects = (
-        tuple(item["candidate"]["code"] for item in results)
-        if not teaching and not problems and all(item["candidate"] for item in results) else tuple()
-    )
+    canonical_subjects, problems, duplicates = _confirmed_subjects(results)
 
     preset_value = state.get(f"factor_preset_{factor_id}", "默认")
     if preset_value not in definition.presets:
@@ -1563,11 +1849,38 @@ def _form(store, definition):
 
     selection = None
     resolution_error = None
-    if not teaching and not source_unavailable and canonical_subjects and not problems:
-        if source_manual:
-            resolve_sources = (source_ref,) if isinstance(source_ref, (SnapshotRef, LibraryRef)) else ()
-        else:
-            resolve_sources = tuple(ref for ref in local.values() if not isinstance(ref, DailyRef))
+    archive_auto_day = None
+    archive_day_resolved = False
+    archive_read_error = False
+    if (
+        not teaching
+        and archive_replay
+        and not source_unavailable
+        and canonical_subjects
+        and not problems
+        and not benchmark_problem
+    ):
+        targets = (*canonical_subjects, benchmark_candidate["code"]) if benchmark_candidate else canonical_subjects
+        if archive_candidates:
+            try:
+                chosen_key, chosen_ref, chosen_cutoff, archive_auto_day, source_check = _archive_select_observation(
+                    store, archive_candidates, factor_id, targets, now,
+                    manual_day=manual_day if date_manual else None, parameters=effective_parameters,
+                )
+            except _DATA_READ_ERRORS:
+                archive_read_error = True
+            else:
+                if source_check is not None:
+                    checking_source = True
+                elif chosen_key is not None:
+                    archive_day_resolved = True
+                    if not source_manual:
+                        source_key = chosen_key
+                        state[f"factor_source_{factor_id}"] = chosen_key
+                        source_ref = choices.get(chosen_key, chosen_ref)
+                    archive_cutoff = chosen_cutoff
+    elif not teaching and not archive_replay and not source_unavailable and canonical_subjects and not problems:
+        resolve_sources = search_sources
         if resolve_sources:
             try:
                 selection = resolve_defaults(
@@ -1576,7 +1889,7 @@ def _form(store, definition):
                     cutoff=manual_cutoff if (cutoff_manual and date_manual) else None,
                     cutoff_time=manual_cutoff_time if (cutoff_manual and not date_manual) else None,
                 )
-            except (ValueError, OSError, PermissionError) as error:
+            except _DATA_READ_ERRORS as error:
                 selection = None
                 resolution_error = error
         if selection is not None and selection.source is not None and not source_manual:
@@ -1587,49 +1900,61 @@ def _form(store, definition):
         st.caption(f"无法按当前条件解析本地来源与日期：{resolution_error}")
     if selection is not None and selection.day is None:
         reasons = "；".join(dict.fromkeys(gap["reason"] for gap in selection.gaps)) or "没有可用的已收盘交易日"
-        st.caption(f"未能自动确定观察日：{reasons}；可改手选。")
+        if date_manual and manual_day is not None:
+            st.caption(f"按当前信息截止，手选日期 {manual_day} 的资料待核对。{reasons}")
+        else:
+            st.caption(f"未能自动确定观察日：{reasons}；可改手选。")
     conflict = bool(selection is not None and any(gap.get("conflict") for gap in selection.gaps))
     if source_unavailable:
-        st.warning("所选来源当前不可用，请重新选择计算来源；日期与截止保持不变。")
-    if conflict and not source_manual:
-        source_options = {"请选择来源": None, **local}
+        st.warning("所选版本当前不可用。请更换本地数据版本，原日期与截止保留。")
+    source_options = {"请选择来源": None, **local}
+    if (conflict or access_error is not None) and not source_manual:
         state[f"factor_source_{factor_id}"] = "请选择来源"
-    else:
-        source_options = dict(local)
-        if source_unavailable:
-            source_options = {requested_source: None, **source_options}
-            state[f"factor_source_{factor_id}"] = requested_source
-        elif state.get(f"factor_source_{factor_id}") not in source_options:
-            source_options = {"请选择来源": None, **source_options}
-            state[f"factor_source_{factor_id}"] = "请选择来源"
+        source_ref = None
+    elif source_unavailable:
+        source_options[requested_source] = None
+        state[f"factor_source_{factor_id}"] = requested_source
+    elif state.get(f"factor_source_{factor_id}") not in source_options:
+        state[f"factor_source_{factor_id}"] = "请选择来源"
 
     if teaching:
         state[f"factor_source_{factor_id}"] = "教学样例"
-        st.caption("计算来源 · 离线合成示例（只用于复算示例）")
+        st.caption("试算数据 · 离线合成示例")
     else:
         if not local:
-            st.caption("当前数据根没有本地已发布输入，可打开数据页或查看计算示例。")
+            st.caption("暂无本地数据版本。可去数据页核对，或在公式档案中查看示例。")
             st.button("去数据页", key="factor_open_data_page", on_click=_go_data_page)
-        else:
-            st.caption(f"本地已发布 {len(local)} 份；自动比较所选对象与因子可用的最新资料。")
-        st.selectbox(
-            "计算来源",
-            list(source_options),
-            key=f"factor_source_{factor_id}",
-            format_func=lambda key: (
-                "请选择来源" if key == "请选择来源"
-                else f"所选来源当前不可用 · {key}" if source_options[key] is None
-                else _source_label(source_options[key])
-            ),
-            on_change=_source_changed, args=(definition,),
-        )
+        if local or source_unavailable:
+            if source_ref is not None and (source_manual or not checking_source):
+                mode = "手动固定" if source_manual else "自动选用"
+                st.markdown(f"**本地数据版本**　{source_labels[_source_key(source_ref)]} · {mode}")
+            elif not has_input:
+                st.caption("输入证券后自动查找适用资料。")
+        with st.expander("更换本地数据版本"):
+            st.selectbox(
+                "本地数据版本",
+                list(source_options),
+                key=f"factor_source_{factor_id}",
+                format_func=lambda key: (
+                    "自动选择适用版本" if key == "请选择来源"
+                    else source_labels.get(key, "已选版本不可用")
+                ),
+                help="选项显示数据合集的发布日期或快照的入库日期（北京时间）。请求交易日另行选择。",
+                on_change=_source_changed, args=(definition,),
+            )
+        if source_check is not None:
+            _render_source_check(source_check)
+        elif access_error is not None:
+            st.button("查看本地数据", key="factor_view_local_data", on_click=_go_data_page)
+            st.button("重新查找", key="factor_refresh_source_access",
+                      on_click=lambda: state.pop("factor_source_access", None))
     source_key = state.get(f"factor_source_{factor_id}")
     source_ref = choices.get(source_key) if source_key in choices else None
     teaching = source_key == "教学样例" and bool(state.get(f"factor_teaching_loaded_{factor_id}"))
     if isinstance(source_ref, DailyRef):
         st.caption("按日数据请填写完整证券代码，并手选观察日。")
     if conflict:
-        optional = "、".join(_source_label(item) for item in next(
+        optional = "、".join(source_labels[_source_key(item)] for item in next(
             gap["sources"] for gap in selection.gaps if gap.get("conflict")
         ))
         if source_manual:
@@ -1653,7 +1978,16 @@ def _form(store, definition):
     else:
         if not date_manual:
             state[day_key] = selection.day if selection is not None else None
-        if not cutoff_manual:
+            if archive_replay and canonical_subjects and not problems and not benchmark_problem:
+                if archive_read_error:
+                    st.warning("暂时无法核对该版本的行情及交易日历，请恢复原件或更换数据版本。")
+                elif source_check is not None:
+                    checking_source = True
+                elif archive_day_resolved:
+                    state[day_key] = archive_auto_day
+                    if state[day_key] is None:
+                        st.caption("这版数据未查到所选对象共同有行情记录的已收盘交易日，可手选日期或更换版本。")
+        if not cutoff_manual and not archive_replay:
             current = state.get(day_key)
             state[cutoff_key] = close_cutoff(current).time() if current is not None else None
 
@@ -1661,39 +1995,65 @@ def _form(store, definition):
     day = date_col.date_input(
         "请求交易日", value=None, key=day_key, on_change=_mark_manual, args=(factor_id, "date"),
     )
-    cutoff_time = cutoff_col.time_input(
-        "信息截止（北京时间）", value=None, key=cutoff_key,
-        on_change=_mark_manual, args=(factor_id, "cutoff"),
-    )
+    if archive_replay:
+        cutoff_time = archive_cutoff.astimezone(CN).time() if archive_cutoff else None
+        cutoff_col.caption(
+            f"信息截止（北京时间）\n\n{archive_cutoff.astimezone(CN):%Y-%m-%d %H:%M:%S}"
+            if archive_cutoff else "信息截止 · 待选版本"
+        )
+    else:
+        cutoff_time = cutoff_col.time_input(
+            "信息截止（北京时间）", value=None, key=cutoff_key,
+            on_change=_mark_manual, args=(factor_id, "cutoff"),
+        )
     if example_open:
         st.caption(
             f"示例日期 {day if day is not None else '待补齐'} · "
             f"示例截止 {cutoff_time if cutoff_time is not None else '待补齐'}（可编辑）"
         )
     else:
-        st.caption(
-            f"日期：{'手选' if state.get(f'factor_date_manual_{factor_id}') else '自动'} · "
-            f"截止：{'手选' if state.get(f'factor_cutoff_manual_{factor_id}') else '自动'}"
-        )
+        cutoff_mode = "按档案发布时间" if archive_replay else ("手选" if cutoff_manual else "自动")
+        st.caption(f"日期：{'手选' if date_manual else '自动'} · 截止：{cutoff_mode}")
         if isinstance(source_ref, DailyRef):
             # 按日数据只接受完整代码与手选观察日，不提供会清空日期的自动选日动作。
             if day is None:
                 st.caption("观察日：待手选")
         else:
             st.button(
-                "使用本地最新日期", key=f"factor_latest_date_{factor_id}", on_click=_latest_date, args=(factor_id,)
+                "使用本地最新日期", key=f"factor_latest_date_{factor_id}", on_click=_latest_date, args=(factor_id,),
+                disabled=checking_source,
             )
 
-    cutoff_value = datetime.combine(day, cutoff_time, CN) if day is not None and cutoff_time is not None else None
+    cutoff_value = archive_cutoff if archive_replay else (
+        datetime.combine(day, cutoff_time, CN) if day is not None and cutoff_time is not None else None
+    )
     if not teaching:
         confirm_cache = {}
 
         def confirm(candidate, token):
-            key = (source_ref, candidate["code"], day, cutoff_value)
+            key = (source_ref, candidate["code"], day, cutoff_value, archive_replay)
             if key not in confirm_cache:
-                confirm_cache[key] = _confirm_identity(
-                    store, source_ref, definition, token, candidate, day=day, cutoff=cutoff_value,
-                )
+                try:
+                    if archive_replay:
+                        matches = archive_identity(store, source_ref, candidate["code"], cutoff_value, day=day)
+                        match = next((item for item in matches if item["code"] == candidate["code"]), None)
+                        if match is not None:
+                            confirm_cache[key] = dict(
+                                candidate,
+                                name=match.get("name"),
+                                name_restricted=bool(match.get("name_restricted")),
+                                status=match.get("status", candidate.get("status")),
+                                market=match.get("market") or candidate.get("market"),
+                            )
+                        else:
+                            confirm_cache[key] = None
+                    else:
+                        confirm_cache[key] = _confirm_identity(
+                            store, source_ref, definition, token, candidate, day=day, cutoff=cutoff_value,
+                        )
+                except _DATA_READ_ERRORS:
+                    st.warning("无法复核当前发布中的对象，请恢复原件或更换本地数据版本。")
+                    confirm_cache[key] = None
             return confirm_cache[key]
 
         for item in results:
@@ -1704,14 +2064,7 @@ def _form(store, definition):
                     if candidate is None:
                         item["problem"] = "unknown"
                     item["candidate"] = candidate
-        problems = [item["problem"] for item in results if item["problem"]]
-        codes = [item["candidate"]["code"] for item in results if item["candidate"]]
-        if len(set(codes)) != len(codes):
-            problems.append("duplicate")
-        canonical_subjects = (
-            tuple(item["candidate"]["code"] for item in results)
-            if not problems and all(item["candidate"] for item in results) else tuple()
-        )
+        canonical_subjects, problems, duplicates = _confirmed_subjects(results)
         if benchmark_candidate is not None and source_ref is not None and day is not None and cutoff_value is not None:
             benchmark_candidate = confirm(benchmark_candidate, benchmark_candidate["code"])
             if benchmark_candidate is None:
@@ -1736,8 +2089,8 @@ def _form(store, definition):
             candidate = item["candidate"]
             name = candidate.get("name") or ("名称受限" if candidate.get("name_restricted") else "名称待证")
             st.caption(f"{name} · {candidate['code']}")
-    if "duplicate" in problems:
-        st.caption(f"重复的规范代码：{'、'.join(codes)}；请合并或移除后提交。")
+    if duplicates:
+        st.caption(f"重复的规范代码：{'、'.join(duplicates)}；请合并或移除后提交。")
     if "benchmark" in roles and benchmark_text:
         if benchmark_problem == "unknown":
             st.caption("基准未找到可核对的对象")
@@ -1746,7 +2099,7 @@ def _form(store, definition):
                 "名称受限" if benchmark_candidate.get("name_restricted") else "名称待证"
             )
             st.caption(f"基准 {name} · {benchmark_candidate['code']}")
-        elif benchmark_problem and benchmark_problem != "ambiguous":
+        elif benchmark_problem and benchmark_problem not in ("ambiguous", "invalid"):
             st.caption(f"基准无法确认：{benchmark_problem}")
 
     for item in results:
@@ -1784,13 +2137,17 @@ def _form(store, definition):
     if teaching:
         st.caption("教学样例已载入，所选对象及期间待计算核对")
     elif day is not None:
-        label = _source_label(source_ref) if source_ref is not None else "待选来源"
-        cutoff_text = f"{cutoff_time:%H:%M}" if cutoff_time is not None else "待填"
+        label = source_labels[_source_key(source_ref)] if source_ref is not None else (
+            "暂无可用版本" if access_error is not None else "待选版本"
+        )
+        cutoff_text = f"{cutoff_value.astimezone(CN):%Y-%m-%d %H:%M:%S}" if archive_replay and cutoff_value else (
+            f"{cutoff_time:%H:%M}" if cutoff_time is not None else "待填"
+        )
         st.caption(
             f"本次请求 {day} {_request_kind(definition)} · 来源 {label} · "
             f"截止 {cutoff_text}（北京时间）"
         )
-        if not source_unavailable:
+        if not source_unavailable and not checking_source and not archive_replay:
             st.caption(f"资料核对 · {_request_availability(selection, day)}")
     if selection is not None and selection.source is not None:
         for basis in selection.basis:
@@ -1799,8 +2156,11 @@ def _form(store, definition):
         for reason in dict.fromkeys(gap["reason"] for gap in selection.gaps):
             st.caption(reason)
     has_object_input = teaching or any(token for token in tokens) or any(item["token"] for item in results)
-    if (day is None or cutoff_time is None) and has_object_input:
-        st.error("请补齐观察日与信息截止。")
+    if has_object_input and not checking_source and not archive_replay:
+        if day is None and isinstance(source_ref, DailyRef):
+            st.error("请选择观察日。")
+        elif day is None or cutoff_time is None:
+            st.error("请补齐观察日与信息截止。")
 
     presets, reset = st.columns([2, 1], vertical_alignment="bottom")
     preset = presets.selectbox(
@@ -1809,30 +2169,33 @@ def _form(store, definition):
     )
     reset.button(
         "恢复默认", key=f"factor_reset_{factor_id}", type="tertiary",
-        on_click=_set_default, args=(definition,),
+        on_click=_bind_click, args=(f"factor_reset_{factor_id}", factor_id),
     )
     raw_key = f"factor_parameters_{factor_id}_{preset}"
     if raw_key not in state:
         state[raw_key] = _dump(_initial_parameters(definition, preset, local=not teaching, roles=roles))
     controls = st.container(key="factor_parameters")
     advanced = st.expander("高级参数 · 查看有效配置")
+    if isinstance(source_ref, DailyRef):
+        advanced.caption(f"固定数据序号 {source_ref.sequence} · {_daily_root_label(source_ref)}")
+    elif source_ref is not None:
+        advanced.caption(f"完整版本编号 {_source_key(source_ref)}")
     if factor_id in MOMENTUM_PRICE_FACTORS and raw_key in state:
         try:
-            stored = json.loads(state.get(raw_key, "{}") or "")
+            stored = _parameter_updates(state.get(raw_key, "{}"))
         except ValueError:
             stored = {}
-        if isinstance(stored, dict) and stored.get("months") and stored.get("skip") != 0:
+        if stored.get("months") and stored.get("skip") != 0:
             state[raw_key] = _dump(dict(stored, skip=0))
     raw = advanced.text_area(
-        "完整计算参数", value=None, key=raw_key, on_change=_advanced_changed, args=(definition,),
+        "完整计算参数", value=None, key=raw_key, on_change=_advanced_changed, args=(definition, raw_key),
     )
     updates = None
     try:
-        updates = json.loads(raw or "")
-        if not isinstance(updates, dict):
-            raise ValueError("计算参数须为 JSON 对象")
+        updates = _parameter_updates(raw)
     except ValueError as error:
-        controls.error(f"参数错误 · {error}")
+        field = f"{error.field} " if hasattr(error, "field") else ""
+        controls.error(f"参数错误 · {field}{error}。请修正高级参数或恢复默认。")
     if isinstance(updates, dict) and factor_id in MOMENTUM_PRICE_FACTORS and updates.get("months"):
         updates = dict(updates, skip=0)
     parameters = (
@@ -1849,6 +2212,7 @@ def _form(store, definition):
             parameters["mode"] = nested["mode"]
     descriptions = parameter_descriptions(definition)
     months_mode = bool(parameters.get("months")) and factor_id in MOMENTUM_PRICE_FACTORS
+    component_errors = []
     with controls:
         timing_columns = (
             dict(zip(("window", "skip"), st.columns(2), strict=True))
@@ -1870,12 +2234,16 @@ def _form(store, definition):
                     continue
                 if spec["minimum"] is not None and value < spec["minimum"]:
                     continue
-            with timing_columns.get(name, nullcontext()):
-                _parameter_control(
-                    raw_key, (name,), value, _parameter_label(spec), factor_id=factor_id,
-                    choices=spec["choices"], minimum=spec["minimum"],
-                )
-            if name == "components":
+            if name != "components":
+                with timing_columns.get(name, nullcontext()):
+                    _parameter_control(
+                        raw_key, (name,), value, _parameter_label(spec), factor_id=factor_id,
+                        choices=spec["choices"], minimum=spec["minimum"], disabled=updates is None,
+                    )
+            else:
+                if not isinstance(value, dict):
+                    component_errors.append("components 需要 JSON 对象")
+                    continue
                 setting_labels = {"weight": "权重", "direction": "方向", "neutralize": "中性化", "source": "权重出处"}
                 child_labels = {
                     "basis": "价格口径", "direction": "方向", "event_type": "事项类型",
@@ -1884,11 +2252,22 @@ def _form(store, definition):
                     "multiplier": "倍数", "period": "报告期",
                 }
                 for component, settings in value.items():
-                    child = get_factor(component)
+                    path = f"components.{component}"
+                    try:
+                        child = get_factor(component)
+                    except KeyError:
+                        component_errors.append(f"{path} 未登记的截面分量")
+                        continue
+                    if not isinstance(settings, dict):
+                        component_errors.append(f"{path} 需要 JSON 对象")
+                        continue
                     st.caption(child.name)
                     child_descriptions = parameter_descriptions(child)
                     for field, setting in settings.items():
-                        if field == "parameters" and isinstance(setting, dict):
+                        if field == "parameters":
+                            if not isinstance(setting, dict):
+                                component_errors.append(f"{path}.parameters 需要 JSON 对象")
+                                continue
                             for key, parameter in setting.items():
                                 child_spec = child_descriptions.get(key)
                                 if child_spec is None:
@@ -1908,17 +2287,10 @@ def _form(store, definition):
                                 raw_key, (name, component, field), setting, label, factor_id=factor_id,
                                 help_text=help_text if field == "direction" else None,
                             )
-    _parameter_hint(definition, parameters)
-    preview_subjects = (
-        canonical_subjects
-        or tuple(str(token).strip() for token in tokens if str(token).strip())
-        or tuple(sample["subjects"])
-    )
-    _momentum_hint(
-        store, definition, choices["教学样例"] if teaching else source_ref, day, parameters,
-        sample if teaching else None, cutoff=cutoff_value, subjects=preview_subjects,
-    )
-
+    for error in component_errors:
+        controls.error(f"参数错误 · {error}")
+    if component_errors:
+        updates = None
     trial = None
     subjects = canonical_subjects
     if (
@@ -1945,14 +2317,14 @@ def _form(store, definition):
             try:
                 trial = build_trial(
                     choices["教学样例"] if teaching else source_ref,
-                    FactorRequest(factor_id, subjects, day, datetime.combine(day, cutoff_time, CN), updates),
+                    FactorRequest(factor_id, subjects, day, cutoff_value, updates, archive_replay=archive_replay),
                 )
             except ValueError as error:
                 controls.error(f"参数错误 · {getattr(error, 'field', '')} {error}")
 
     display_only = False
     if (
-        trial is None and problems and not benchmark_problem and isinstance(updates, dict)
+        not archive_replay and trial is None and problems and not benchmark_problem and isinstance(updates, dict)
         and source_ref is not None and day is not None and cutoff_time is not None
     ):
         raw_subjects = (
@@ -1969,17 +2341,28 @@ def _form(store, definition):
             except ValueError:
                 trial = None
 
-    draft = _capture_draft(factor_id)
-    if state.get(f"factor_draft_touched_{factor_id}") and not _example_open(factor_id):
-        # 示例内的编辑不写入研究草稿；退出示例时恢复进入前的草稿。
-        state.setdefault("factor_drafts", {})[factor_id] = draft
+    _parameter_hint(definition, parameters)
+    preview_trial = trial
+    if trial is not None and not checking_source and not archive_replay:
+        try:
+            preview_trial = preview_session(store, trial, selection)
+        except _DATA_READ_ERRORS:
+            st.warning("无法核对固定发布的交易日历。")
+            return None, False, trial.request.parameters, "暂时无法读取所选版本，请重试。"
+        if preview_trial.trade_date != trial.trade_date:
+            reason = "周末" if trial.trade_date.weekday() >= 5 else "已证休市"
+            st.write(
+                f"{'、'.join(trial.subjects)} · {trial.trade_date} {reason}，"
+                f"预计按 {preview_trial.trade_date} 的 {preview_trial.cutoff:%H:%M}（北京时间）核对资料。"
+            )
+        _momentum_hint(
+            store, definition, trial.source, preview_trial.trade_date, trial.request.parameters,
+            sample if teaching else None, cutoff=preview_trial.cutoff, subjects=trial.subjects,
+        )
+
     state["factor_return_state"] = {
-        **draft,
-        "factor_catalog_page": state.get("factor_catalog_page", 1),
-        **{key: state[key] for key in (
-            "factor_search", "factor_category", "factor_subject_kind", "factor_output_kind", "factor_id",
-            "factor_archived_attempt",
-        ) if key in state},
+        **_record_draft(factor_id),
+        **{key: state[key] for key in _POSITION_KEYS if key in state},
     }
     if not _example_open(factor_id):
         _remember_conditions(
@@ -1991,19 +2374,19 @@ def _form(store, definition):
             roles=state.get(f"factor_bound_roles_{factor_id}") or {},
         )
     if trial is None:
-        return None, False, parameters
+        return None, False, parameters, _FINDING_INPUT if source_check is not None else access_error
     if display_only:
         advanced.caption("本次有效参数")
         advanced.code(_dump(trial.request.parameters), language="json")
-        return trial, False, trial.request.parameters
+        return trial, False, trial.request.parameters, access_error
 
     advanced.caption("本次有效参数")
     advanced.code(_dump(trial.request.parameters), language="json")
     try:
-        preview = preview_inputs(store, trial)
-    except (ValueError, OSError, PermissionError):
+        preview = preview_inputs(store, preview_trial)
+    except _DATA_READ_ERRORS:
         st.warning("无法核对固定发布的覆盖与当前读权。")
-        return None, False, trial.request.parameters
+        return None, False, trial.request.parameters, "暂时无法读取所选版本，请重试。"
     states = {"covered": "已具备", "missing": "缺输入", "denied": "用途受限", "pending": "待计算核对"}
     with st.expander("输入覆盖与许可"):
         for check in preview.checks:
@@ -2013,9 +2396,10 @@ def _form(store, definition):
                 f"{states[check['state']]} · {check['subject']} · {check['field']} · "
                 f"{period} · {check['purpose']} · {source} · {check['reason']}"
             )
-    if not preview.can_submit:
-        st.warning("当前发布对本次因子用途无可读输入。")
-    return trial, preview.can_submit and not problems and not benchmark_problem, trial.request.parameters
+    return (
+        trial, preview.can_submit and not problems and not benchmark_problem, trial.request.parameters,
+        None if preview.can_submit else _NO_VERSION_INPUT,
+    )
 
 _TEACHING_HEADINGS = ("## 教学手算", "## 教学演算与易误读之处")
 
@@ -2030,15 +2414,22 @@ def _teaching_narrative(definition):
     return None
 
 
+def _apply_example_click(definition, bound_clicks):
+    factor_id = definition.factor_id
+    enter_key = "factor_load_teaching"
+    exit_key = f"factor_example_exit_{factor_id}"
+    # 同一轮可能还有参数失焦回调。等它写完原草稿，再切换示例并清理旧控件。
+    if bound_clicks.get(enter_key) == factor_id:
+        _open_example(definition)
+    elif bound_clicks.get(exit_key) == factor_id:
+        _close_example(definition)
+
+
 def _factor_example(definition):
     factor_id = definition.factor_id
     sample = teaching_document(TeachingSource(definition.example_id))
-    opened = _example_open(factor_id)
     with st.container(key=f"factor_example_{factor_id}"):
-        if not opened:
-            st.button("查看计算示例", key="factor_load_teaching", on_click=_open_example, args=(definition,))
-            return
-        st.subheader("计算示例")
+        st.subheader("公式示例（合成数据）")
         subjects = "、".join(sample["subjects"])
         st.markdown(
             f"**示例问题**　用合成证券 {subjects} 演示「{definition.name}」"
@@ -2075,9 +2466,9 @@ def _factor_example(definition):
             f"`tables.daily_bars` 是逐日行情（{len(bars)} 行，{span}）。"
         )
         st.caption("在右侧或下方「试算配置」点「计算因子」即用示例输入显式复算，只登记教学来源；退出示例恢复研究草稿。")
+        exit_key = f"factor_example_exit_{factor_id}"
         st.button(
-            "退出示例", key=f"factor_example_exit_{factor_id}",
-            on_click=_close_example, args=(definition,),
+            "返回本地数据试算", key=exit_key, on_click=_bind_click, args=(exit_key, factor_id),
         )
 
 
@@ -2087,14 +2478,17 @@ def _factor_profile(definition):
         <article class="factor-profile" aria-labelledby="selected-factor-title">
           <p class="factor-class">{escape(factor_id)}</p>
           <h2 id="selected-factor-title">{escape(definition.name)}</h2>
-          <p class="factor-intro">{escape(_catalog_description(definition))}</p>
+          <p class="factor-intro"><strong>衡量什么</strong>　{escape(_catalog_description(definition))}</p>
         </article>
     """)
 
 
 def _factor_documents(definition):
     factor_id = definition.factor_id
-    with st.expander("完整档案 · 公式与教学手算"):
+    with st.expander("完整档案 · 公式与示例"):
+        if not _example_open(factor_id):
+            enter_key = "factor_load_teaching"
+            st.button("用合成数据演示公式", key=enter_key, on_click=_bind_click, args=(enter_key, factor_id))
         st.caption(
             f"适用对象 · {'、'.join(definition.subject_kind)} | "
             f"输出 · {definition.output_label} / {definition.unit}"
@@ -2242,7 +2636,7 @@ def render_factor_page(store, root):
         else:
             st.session_state.update(saved)
     st.header("因子试验工作台")
-    with st.container(key="factor_desk"):
+    with library_read_scope(index_dir=root / "member-index"), st.container(key="factor_desk"):
         with st.container(key="factor_catalog"):
             directory_open = st.session_state.get("factor_directory_open", False)
             is_open = "expanded" if directory_open else "collapsed"
@@ -2258,6 +2652,9 @@ def render_factor_page(store, root):
             ):
                 st.session_state["factor_directory_open"] = not directory_open
                 st.rerun()
+        previous = st.session_state.get("factor_draft_id")
+        if previous is not None and (definition is None or previous != definition.factor_id):
+            _record_draft(previous)
         if definition is None:
             # 零命中或原选中项被排除：保留筛选、选中项与已保存草稿，收起配置和运行入口。
             # 目录不渲染时 Streamlit 会清理表单控件状态；示例上下文先退回研究草稿，
@@ -2265,14 +2662,18 @@ def render_factor_page(store, root):
             _close_other_examples(keep=None)
             st.session_state.pop("factor_draft_id", None)
             return
+        if bound_clicks.get(f"factor_reset_{definition.factor_id}") == definition.factor_id:
+            _set_default(definition)
+        _apply_example_click(definition, bound_clicks)
         with st.container(key="factor_intro"):
             _factor_profile(definition)
-            _factor_example(definition)
+            if _example_open(definition.factor_id):
+                _factor_example(definition)
         with st.container(key="factor_sheet"):
-            trial, can_submit, parameters = _form(store, definition)
+            trial, can_submit, parameters, input_notice = _form(store, definition)
             actions = st.container()
         with st.container(key="factor_center"):
-            _run_controls(store, trial, can_submit, actions, bound=bound_clicks)
+            _run_controls(store, trial, can_submit, actions, bound=bound_clicks, input_notice=input_notice)
             with st.container(key="factor_reference"):
                 _factor_documents(definition)
                 _factor_validation(root, definition, parameters)

@@ -307,7 +307,7 @@ def test_package_web_filter_and_csv(tmp_path, monkeypatch, source_facts):
         product_id="ts_a_daily",
         approved_scope_ref="synthetic",
         license_ref="synthetic",
-        allowed_operations=["read", "acquire", "import"],
+        allowed_operations=["read", "acquire", "import", "download"],
         markets=["SH"],
         codes=["SYNTH.SH"],
         start="2000-01-01",
@@ -345,7 +345,8 @@ def test_package_web_filter_and_csv(tmp_path, monkeypatch, source_facts):
     count = len(adapter.client.calls)
     exported = {}
     monkeypatch.setattr(
-        "streamlit.download_button", lambda label, content, **kw: exported.update({kw["key"]: content}) or False
+        "streamlit.download_button",
+        lambda label, content, **kw: exported.update({kw["key"]: content() if callable(content) else content}) or False,
     )
     monkeypatch.setattr(sys, "argv", ["app.py", "--root", str(tmp_path)])
     app = AppTest.from_file(str(Path(app_module.__file__))).run()
@@ -560,7 +561,10 @@ def forbidden(*a, **k):
     raise AssertionError('query must not fetch')
 TushareProvider.fetch = forbidden
 exports = {}
-st.download_button = lambda label, content, **kw: exports.update({kw['key']: content}) or False
+def record_download(label, content, **kw):
+    exports[kw['key']] = content() if callable(content) else content
+    return False
+st.download_button = record_download
 sys.argv = ['app.py', '--root', str(Path('store').resolve())]
 app = AppTest.from_file(module.__file__).run()
 assert not app.exception
@@ -599,7 +603,7 @@ def _library_web_fixture(tmp_path, source_facts):
         root = tmp_path / f"source-{day}"
         owner = DataStore(root, providers={"tushare": TushareProvider(client=source_facts.SourceClient())})
         grant = dict(product_id="ts_a_daily", approved_scope_ref="synthetic", license_ref="synthetic",
-                     allowed_operations=["read", "acquire"], markets=["SH"], codes=["SYNTH.SH"],
+                     allowed_operations=["read", "acquire", "download"], markets=["SH"], codes=["SYNTH.SH"],
                      start="2026-01-01", end="2026-12-31", acquire_until="2099-12-31")
         (root / "data-entitlements.json").write_text(json.dumps({"grants": [grant]}))
         ref = owner.prepare(DataRequest(
@@ -630,8 +634,10 @@ def test_library_web_pins_submitted_selection(tmp_path, monkeypatch, source_fact
     monkeypatch.setattr("hetu_data.providers.tushare.TushareProvider._query", no_wire)
     monkeypatch.setattr(sys, "argv", ["app.py", "--root", str(tmp_path)])
     exports = {}
-    monkeypatch.setattr("streamlit.download_button",
-                        lambda label, content, **kw: exports.update({kw["key"]: content}))
+    monkeypatch.setattr(
+        "streamlit.download_button",
+        lambda label, content, **kw: exports.update({kw["key"]: content() if callable(content) else content}),
+    )
     app = AppTest.from_file(app_module.__file__).run()
     assert any(widget.key == "library_version" for widget in app.selectbox)
     app.selectbox(key="library_version").set_value(ref.library_id)
@@ -655,6 +661,16 @@ def test_library_web_pins_submitted_selection(tmp_path, monkeypatch, source_fact
         if cell["cell_type"] == "code":
             exec(compile("".join(cell["source"]), str(notebook), "exec"), namespace)
     assert namespace["csv_bytes"] == old
+    permission = Path(assets[0]["root"]) / "data-entitlements.json"
+    before = permission.read_bytes()
+    revoked = json.loads(before)
+    revoked["grants"][0]["allowed_operations"].remove("download")
+    permission.write_text(json.dumps(revoked))
+    cells = [cell for cell in json.loads(notebook.read_text())["cells"] if cell["cell_type"] == "code"]
+    exec(compile("".join(cells[-1]["source"]), str(notebook), "exec"), namespace)
+    assert namespace["bars"].date.tolist() == ["2026-01-05", "2026-01-06"]
+    assert pd.read_csv(io.BytesIO(namespace["csv_bytes"])).date.tolist() == ["2026-01-06"]
+    permission.write_bytes(before)
     new = publish_library(store, asset_snapshots=(assets[-1],))
     app.run()
     assert old == exports["library_csv"]

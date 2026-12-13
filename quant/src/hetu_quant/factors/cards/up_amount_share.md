@@ -16,4 +16,4 @@
 
 实际代码在 `hetu_quant.factors.market_activity.up_amount_share`。自测入口为 `quant/tests/test_factor_entry.py`。工作台分别显示实际自测、所选资料缺口及效果未验证。未来可在同类证券中检验读数与下一月相对基准收益的关系，目前无效果证据引用。
 
-工作台选择「教学样例」可下载 `up_amount_share_60d.json`。公式反例节点为 `quant/tests/test_factor_formula_evidence.py::test_formula_discriminator[up_amount_share]`。反例基于该原始样例变更，收据列出变化、独立预期与实际结果。
+在工作台展开「完整档案 · 公式与示例」并点击「用合成数据演示公式」，即可点击「下载本示例输入（JSON）」下载 `up_amount_share_60d.json`（完成后可点击「返回本地数据试算」恢复研究草稿）。公式反例节点为 `quant/tests/test_factor_formula_evidence.py::test_formula_discriminator[up_amount_share]`。反例基于该原始样例变更，收据列出变化、独立预期与实际结果。

@@ -19,7 +19,14 @@ import pyarrow.parquet as pq
 from hetu_data.catalog import CN, CatalogStore
 from hetu_data.locking import worker_lock
 from hetu_data.models import SnapshotRef
-from hetu_data.store import TABLE_SCHEMAS, SnapshotTamperedError, _sha256
+from hetu_data.store import (
+    TABLE_SCHEMAS,
+    SnapshotTamperedError,
+    _file_dependencies,
+    _partition_digest,
+    _regular_identity,
+    _sha256,
+)
 
 _DISCLOSURES = {
     "financial_reports": ("available_at", "ann_date"),
@@ -606,8 +613,10 @@ def _role_days(catalog, sequence, table, axis, start, end):
         """
     groups = "candidates" if include_ex_date_peers else "matches"
     return catalog.execute(matches + f"""
-        SELECT DISTINCT day FROM daily_role_members JOIN {groups} USING(identity)
-        WHERE table_name=:table AND sequence<=:sequence
+        SELECT DISTINCT member.day, daily_days.digest
+        FROM daily_role_members member JOIN {groups} USING(identity)
+        JOIN daily_days ON daily_days.day=member.day
+        WHERE member.table_name=:table AND member.sequence<=:sequence
     """, dict(table=table, axis=axis, start=str(start), end=str(end), sequence=sequence))
 
 
@@ -623,11 +632,17 @@ def scan_rows(store, sequence, table, *, start=None, end=None, codes=(), product
         else:
             date_bound = start is not None and end is not None
             selected = cat.execute(
-                "SELECT day FROM daily_days WHERE first_sequence<=?"
+                "SELECT day,digest FROM daily_days WHERE first_sequence<=?"
                 + (" AND day BETWEEN ? AND ?" if date_bound else ""),
                 (sequence, str(start), str(end)) if date_bound else (sequence,),
             )
-        paths = [str(day_path(store.root, row["day"])) for row in selected]
+        files = [(day_path(store.root, row["day"]), row["digest"]) for row in selected]
+        paths = [str(path) for path, _ in files]
+        if _file_dependencies.get() is not None:
+            for path, digest in files:
+                identity = _regular_identity(path)
+                if identity is None or _partition_digest(path, identity) != digest:
+                    raise SnapshotTamperedError(f"已登记的按日原件缺失或变动：{path.name}")
         undated = []
         if table in _INTERVALS or table == "_coverage":
             for item in cat.execute("SELECT record FROM daily_undated WHERE sequence<=?", (sequence,)):
@@ -649,10 +664,13 @@ def scan_rows(store, sequence, table, *, start=None, end=None, codes=(), product
     if product_id is not None:
         conditions.append("product_id=?")
         args.append(product_id)
-    with duckdb.connect() as reader:
-        result = reader.execute(
-            f"SELECT {columns} FROM read_parquet(?) WHERE " + " AND ".join(conditions), args,
-        ).to_arrow_table()
+    try:
+        with duckdb.connect() as reader:
+            result = reader.execute(
+                f"SELECT {columns} FROM read_parquet(?) WHERE " + " AND ".join(conditions), args,
+            ).to_arrow_table()
+    except (duckdb.IOException, duckdb.InvalidInputException) as error:
+        raise SnapshotTamperedError("无法读取已登记的按日原件") from error
     return [*undated, *(decode_row(row) for row in result.to_pylist())]
 
 

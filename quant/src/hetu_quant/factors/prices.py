@@ -12,16 +12,15 @@ from .core import (
     number,
     output,
     positive,
-    price_per_share,
-    quotation,
     require,
     window,
-    yuan_per_stock_share,
 )
 from .series import (
     _calendar,
     calendar_dependencies,
-    comparable_close_field,
+    comparable_bar_prices,
+    comparable_price_scales,
+    comparable_prices,
     daily,
     daily_observations,
     prices,
@@ -106,28 +105,35 @@ def _weighted_sector_bars(facts, request, code, count, previous, proxy):
     return result
 
 
-def _comparable(facts, request, code, count, *, previous=False):
+def _comparable(facts, request, code, count, *, previous=False, to_yuan=False):
     rows = _comparable_bars(facts, request, code, count, previous=previous)
-    return rows, prices(rows, "close")
+    values, unit = comparable_prices(rows, "close", to_yuan=to_yuan)
+    return rows, values, unit
 
 
-def _mean(facts, request, code):
-    rows, values = _comparable(facts, request, code, window(request))
-    return rows, values, float(values.mean())
+def _mean(facts, request, code, *, to_yuan=False):
+    rows, values, unit = _comparable(facts, request, code, window(request), to_yuan=to_yuan)
+    return rows, values, float(values.mean()), unit
 
 
 def sma(facts, request):
     def calculate(code):
-        rows, values, mean = _mean(facts, request, code)
-        return output(code, mean, "元/股", dict(close=float(values[-1]), window=len(values)), rows)
+        rows, values, mean, unit = _mean(facts, request, code, to_yuan=True)
+        detail = dict(close=float(values[-1]), window=len(values))
+        if unit is not None:
+            detail["normalized_unit"] = unit
+        return output(code, mean, unit or "元/股", detail, rows)
 
     return by_subject(facts, request, calculate)
 
 
 def sma_filter(facts, request):
     def calculate(code):
-        rows, values, mean = _mean(facts, request, code)
-        return output(code, int(values[-1] > mean), "信号", dict(mean=mean, close=float(values[-1])), rows)
+        rows, values, mean, unit = _mean(facts, request, code)
+        detail = dict(mean=mean, close=float(values[-1]))
+        if unit is not None:
+            detail["normalized_unit"] = unit
+        return output(code, int(values[-1] > mean), "信号", detail, rows)
 
     return by_subject(facts, request, calculate)
 
@@ -138,11 +144,14 @@ def sma_cross(facts, request):
     require(short < long, "short", "短窗必须小于长窗")
 
     def calculate(code):
-        rows, values = _comparable(facts, request, code, long + 1)
+        rows, values, unit = _comparable(facts, request, code, long + 1)
         previous = values[-short - 1 : -1].mean() - values[:-1].mean()
         current = values[-short:].mean() - values[1:].mean()
         direction = int(previous <= 0 < current) - int(previous >= 0 > current)
-        return output(code, direction, "信号", dict(previous_gap=float(previous), current_gap=float(current)), rows)
+        detail = dict(previous_gap=float(previous), current_gap=float(current))
+        if unit is not None:
+            detail["normalized_unit"] = unit
+        return output(code, direction, "信号", detail, rows)
 
     return by_subject(facts, request, calculate)
 
@@ -152,14 +161,20 @@ def donchian_breakout(facts, request):
 
     def calculate(code):
         rows = _comparable_bars(facts, request, code, max(upper_window, lower_window) + 1)
-        upper = max(number(row, "high") for row in rows[-upper_window - 1 : -1])
-        lower = min(number(row, "low") for row in rows[-lower_window - 1 : -1])
-        close = number(rows[-1], "close")
+        scaled, unit = comparable_bar_prices(rows, {
+            "high": slice(-upper_window - 1, -1), "low": slice(-lower_window - 1, -1), "close": slice(-1, None),
+        })
+        upper = float(scaled["high"].max())
+        lower = float(scaled["low"].min())
+        close = float(scaled["close"][0])
+        detail = dict(upper=upper, lower=lower, close=close, channel_end=rows[-2]["date"])
+        if unit is not None:
+            detail["normalized_unit"] = unit
         return output(
             code,
             int(close > upper) - int(close < lower),
             "信号",
-            dict(upper=upper, lower=lower, close=close, channel_end=rows[-2]["date"]),
+            detail,
             rows,
         )
 
@@ -167,26 +182,7 @@ def donchian_breakout(facts, request):
 
 
 def _comparable_scales(rows, values):
-    fields = [comparable_close_field(row) for row in rows]
-    units = [quotation(row, field, "unit") for row, field in zip(rows, fields, strict=True)]
-    currencies = [quotation(row, field, "currency") for row, field in zip(rows, fields, strict=True)]
-    where = dict(subject=rows[0].get("code"), period=[rows[0]["date"], rows[-1]["date"]], evidence=rows)
-    require(len(set(currencies) - {None}) <= 1, "currency", "可比收盘价缺同币种换算依据", **where)
-    known = set(units) - {None}
-    if len(known) <= 1:
-        return values, None
-    if None not in units and known <= {"点", "指数点", "点位"}:
-        return values, "点"
-    if None not in units and known <= {"元/股", "分/股", "CNY/股"}:
-        normalizer, target = yuan_per_stock_share, "元/股"
-    elif None not in units and known <= {"元/份", "分/份", "CNY/份"}:
-        normalizer, target = price_per_share, "元/份"
-        currencies = [currency or "CNY" for currency in currencies]
-    else:
-        require(False, "unit", "可比收盘价缺同尺度换算依据", **where)
-    normalized = [normalizer(value, currency, unit, **where)
-                  for value, currency, unit in zip(values, currencies, units, strict=True)]
-    return np.asarray(normalized), target
+    return comparable_price_scales(rows, values)
 
 
 def momentum_window(days, trade_date, parameters):
@@ -265,8 +261,10 @@ def _momentum(facts, request, code):
             rows[0] = dict(rows[0], _workbench_calendar=[*rows[0]["_workbench_calendar"], *skipped])
     else:
         rows = _bars_for_proxy(facts, request, code, count, False, proxy)
-    values = prices(rows, "close")
-    (start, end), unit = _comparable_scales([rows[0], rows[-1]], values[[0, -1]])
+    raw_endpoints = np.array(
+        [positive(number(rows[0], "close"), "close"), positive(number(rows[-1], "close"), "close")], dtype=float
+    )
+    (start, end), unit = _comparable_scales([rows[0], rows[-1]], raw_endpoints)
     normalized = dict(start=float(start), end=float(end), unit=unit) if unit is not None else None
     return float(end / start - 1), rows, normalized
 
@@ -311,8 +309,7 @@ def risk_adjusted_momentum(facts, request):
 
     def calculate(code):
         value, motion = momentum(facts, request, code)
-        rows, values = _comparable(facts, request, code, count + 1)
-        values, _ = _comparable_scales(rows, values)
+        rows, values, _ = _comparable(facts, request, code, count + 1)
         vol = float(returns(values).std(ddof=1) * np.sqrt(252))
         return output(code, value / (vol + epsilon), "分数", dict(momentum=value, volatility=vol), motion + rows)
 
@@ -350,7 +347,7 @@ def short_reversal(facts, request):
 
 def price_deviation_z(facts, request):
     def calculate(code):
-        rows, values, mean = _mean(facts, request, code)
+        rows, values, mean, _ = _mean(facts, request, code)
         require(len(values) >= 2, "window", "样本标准差至少需要两个收盘")
         deviation = positive(float(values.std(ddof=1)), "standard_deviation")
         return output(

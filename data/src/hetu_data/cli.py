@@ -172,23 +172,31 @@ def main(argv: list[str] | None = None) -> int:
                 store, ref,
                 codes=tuple(args.codes.split(",")), markets=tuple(args.markets.split(",")) if args.markets else (),
                 start=args.start, end=args.end, columns=tuple(args.columns.split(",")),
-                predicates=tuple(args.predicates), operation="download" if not args.library else "read",
+                predicates=tuple(args.predicates), operation="download",
             )
-            if not args.library and result["bars"].empty:
+            if (not result.get("export_allowed", True) or not list(result["bars"].columns)
+                    or (not args.library and result["bars"].empty)):
                 raise ValueError("no authorized matching rows for export")
             result["bars"].to_csv(args.output, index=False)
         else:
+            from hetu_data.archive import query_archive
+
             if args.markets or args.predicates:
                 raise ValueError("--markets and --predicates require --library")
-            frame = store.read_range(
+            columns = tuple(args.columns.split(","))
+            result = query_archive(
+                store,
                 SnapshotRef(args.snapshot, args.root),
-                "daily_bars",
                 codes=tuple(args.codes.split(",")),
                 start=args.start,
                 end=args.end,
-                columns=tuple(args.columns.split(",")),
+                columns=columns,
+                operation="download",
             )
-            frame.to_csv(args.output, index=False)
+            selected = [column for column in dict.fromkeys(columns) if column in result["bars"]]
+            if not result.get("export_allowed") or not selected:
+                raise ValueError("no authorized matching rows for export")
+            result["bars"].loc[:, selected].to_csv(args.output, index=False)
     except (OSError, ValueError, KeyError, RuntimeError) as error:
         print(f"hetu-data: {error}", file=sys.stderr)
         return 1

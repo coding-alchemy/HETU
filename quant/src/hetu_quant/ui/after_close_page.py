@@ -1,6 +1,7 @@
 """Streamlit views for generation and read-only reopening of after-close research."""
 
 import os
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
@@ -29,6 +30,7 @@ from hetu_quant.ui.submission import bind_click, take_click
 
 DAILY_KEY = "按日数据"
 _BOUND_KEYS = "after_close_bound_click_keys"
+_EVALUATE_KEY = "after_close_evaluate"
 _DAILY_REF_STATE = "after_close_daily_ref"
 _DAILY_DECLINED = "after_close_daily_declined"
 _IMPACT_ENTRY_CAP = 10
@@ -67,10 +69,19 @@ def _daily_choice(store):
 def _source_choices(store):
     """Every render resolves the current fixed input; a click keeps the version it was displayed with."""
     daily = _daily_choice(store)
+    unreadable = []
+    snapshot_ids = store.list_snapshot_ids(on_unreadable=lambda sid, err: unreadable.append((sid, err)))
+    libraries = list_libraries(
+        store,
+        on_unreadable=lambda lid, err: unreadable.append((lid, err)),
+        labels_only=True,
+    )
+    for item_id, error in unreadable:
+        st.warning(f"本地来源 {item_id} 清单损坏或不可读（{error}），已跳过；其余有效版本仍可选择。")
     return {
         **({DAILY_KEY: daily[0]} if daily else {}),
-        **{sid: SnapshotRef(sid, store.root) for sid, _ in store._published_manifests()},
-        **{row["library_id"]: LibraryRef(row["library_id"], store.root) for row in list_libraries(store)},
+        **{sid: SnapshotRef(sid, store.root) for sid in snapshot_ids},
+        **{row["library_id"]: LibraryRef(row["library_id"], store.root) for row in libraries},
     }
 
 
@@ -197,19 +208,22 @@ def _reselect(key, choices, label):
     return False
 
 
+def _input_identity(ref):
+    if isinstance(ref, DailyRef):
+        return f"日库序号 {ref.sequence}"
+    if isinstance(ref, LibraryRef):
+        return f"库号 {ref.library_id}"
+    return f"快照号 {ref.snapshot_id}"
+
+
 def _displayed_input(store, key, ref, day):
     """The fixed input this render shows: root, snapshot or daily sequence, nature and requested day."""
     try:
         nature = input_nature(store, ref, day)
     except (OSError, ValueError, KeyError, TypeError):
         nature = UNPROVED_NATURE
-    if isinstance(ref, DailyRef):
-        identity = f"日库序号 {ref.sequence}"
-    elif isinstance(ref, LibraryRef):
-        identity = f"库号 {ref.library_id}"
-    else:
-        identity = f"快照号 {ref.snapshot_id}"
-    return dict(key=key, date=str(day), root=str(Path(ref.root).resolve()), identity=identity, nature=nature, ref=ref)
+    return dict(key=key, date=str(day), root=str(Path(ref.root).resolve()), identity=_input_identity(ref),
+                nature=nature, ref=ref)
 
 
 def _input_line(shown):
@@ -438,7 +452,10 @@ def _render_follow_up(ref, value, bound):
     signal_id = ref.result_id if value["signal_date"] else (
         previous.get("result_id") if not previous.get("restricted_reason") else None
     )
-    links = list_after_close_evidence(ref.root, signal_id) if signal_id else []
+    links = (
+        list_after_close_evidence(ref.root, signal_id, publication=value if signal_id == ref.result_id else None)
+        if signal_id else []
+    )
     if not links:
         st.markdown("该信号版本暂无已发布的后续证据。")
     for link in links:
@@ -462,9 +479,9 @@ def _render_follow_up(ref, value, bound):
                     _table(data[table], key=f"followup_{source}_{table}")
     store = DataStore(Path(os.environ.get("HETU_DATA_ROOT") or ref.root).expanduser())
     choices = _source_choices(store)
-    if not choices:
-        return
-    if not _reselect("after_close_followup_source", choices, "修订或到期评价的本地输入"):
+    if not choices or not _reselect("after_close_followup_source", choices, "修订或到期评价的本地输入"):
+        if take_click(_EVALUATE_KEY) is not None:
+            st.error("评价未发布。请重新选择可用的本地输入并点击。")
         return
     choice = st.selectbox("修订或到期评价的本地输入", list(choices), key="after_close_followup_source")
     if not value["revision_of"]:
@@ -478,15 +495,42 @@ def _render_follow_up(ref, value, bound):
         if clicked is not None and (new := _publish_clicked(store, clicked, shown, ref.root)):
             _open_result(new.result_id)
 
-    if value["signal_date"] and not value["target"].get("restricted_reason"):
-        through = st.date_input("评价截止交易日", value=date.today(), key="after_close_evaluation_through")
-        if st.button("发布到期评价", key="after_close_evaluate"):
-            from hetu_quant.backtest_evaluation import publish_after_close_evaluation
+    clicked = take_click(_EVALUATE_KEY)
+    if not value["signal_date"] or value["target"].get("restricted_reason"):
+        if clicked is not None:
+            st.error("评价未发布。请打开具有可用信号的盘后发布并重新点击。")
+        return
+    source = choices[choice]
+    if value["revision_of"]:
+        st.caption(f"评价输入 · {_input_identity(source)} · 来源根 {source.root.resolve()}")
+    _render_evaluation(store, source, ref, clicked)
 
-            try:
-                identifier = publish_after_close_evaluation(store, choices[choice], ref, through=through)
-            except (OSError, DataQualityError, SnapshotTamperedError, ValueError) as error:
-                st.error(f"评价未发布。{error}")
-            else:
-                st.session_state["last_after_close_evaluation"] = identifier
-                st.rerun()
+
+def _render_evaluation(store, source, publication, clicked):
+    through = st.date_input("评价截止交易日", value=date.today(), key="after_close_evaluation_through")
+    shown = (
+        replace(publication, root=publication.root.resolve()),
+        replace(source, root=source.root.resolve()),
+        through,
+    )
+    st.button("发布到期评价", key=_EVALUATE_KEY, disabled=through is None,
+              on_click=bind_click, args=(_EVALUATE_KEY, shown))
+    if clicked is None:
+        return
+    if through is None:
+        st.error("评价未发布。请选择评价截止交易日并重新点击。")
+        return
+    if clicked != shown:
+        st.error("评价未发布。点击前展示的发布、固定来源或截止日已变化。请重新核对并点击。")
+        return
+
+    from hetu_quant.backtest_evaluation import publish_after_close_evaluation
+
+    publication, source, through = clicked
+    try:
+        identifier = publish_after_close_evaluation(store, source, publication, through=through)
+    except (OSError, DataQualityError, SnapshotTamperedError, ValueError) as error:
+        st.error(f"评价未发布。{error}")
+    else:
+        st.session_state["last_after_close_evaluation"] = identifier
+        st.rerun()
