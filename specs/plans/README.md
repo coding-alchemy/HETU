@@ -371,6 +371,10 @@ china-macro-fundamentals/README.md及01–06六份阶段计划，共7份。
 4. 分阶段文件命名为 `YYYY-MM-DD-NN-<step-title>.md`，按文件名排序即执行顺序。
 5. 每阶段写明准确范围、前置条件、验证命令、停止门和回退边界；不得复用已删除的历史路径。
 
+### 中国宏观研究中的 A 股市场水位与国家资本传导
+
+2026-12-13 清理已执行的路线图和三个阶段计划，原件按仓库相对路径保存在本地归档。已批准的需求与设计 v0.3 合并为[实现文档 v1.0](../2026-12-12-china-macro-state-capital-implementation.md)。十项评审问题已关闭，真实公开样本仍不足以检验双侧择时。[验收记录](../../.hetu/validation/china-macro-state-capital/acceptance.md) · [计划原件](../../.hetu/validation/china-macro-state-capital/completed-plan-2026-12-13.zip)
+
 
 <a id="china-macro-history-closeout"></a>
 
