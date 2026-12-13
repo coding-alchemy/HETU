@@ -4,6 +4,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import re
+from collections import OrderedDict, defaultdict
+from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from datetime import UTC, date, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -13,25 +18,45 @@ from uuid import uuid4
 import duckdb
 import pandas as pd
 
+from hetu_data.access import AccessDenied
 from hetu_data.archive import (
     _BAR_FIELDS,
     ARCHIVE_COLUMNS,
     _archive_query_details,
+    _calendar_product_markets,
+    _mask_product_frame,
     _new_exception_bar_issues,
     _primary_status_keys,
+    _project_permitted_bars,
     _resolve_archive_source_differences,
     _valid_archive_bars,
     _valid_archive_ohlcv,
     filter_bars,
+    product_query_rights,
 )
 from hetu_data.locking import worker_lock
 from hetu_data.models import DailyRef, LibraryRef, SnapshotRef
-from hetu_data.store import TABLE_SCHEMAS, DataStore, SnapshotTamperedError, _sha256, query_column
+from hetu_data.range_index import RangeIndex
+from hetu_data.store import (
+    TABLE_SCHEMAS,
+    DataStore,
+    SnapshotTamperedError,
+    _browse_documents,
+    _file_identity,
+    _locked_documents,
+    _partition_entries,
+    _regular_identity,
+    _resolved_directory,
+    _sha256,
+    _snapshot_document,
+    query_column,
+)
 
 _PROVENANCE = ("source_root", "snapshot_id")
 _LEGACY_CLOSE_FIELDS = {"table_name", "record_key", "revision_id", "evidence_ref",
                         "sha256", "verified", "published_at"}
-_SUMMARY = ("library_id", "previous_library_id", "created_at", "status", "source_policy", "sources")
+_LABEL_FIELDS = ("library_id", "previous_library_id", "created_at", "status", "source_policy")
+_SUMMARY = (*_LABEL_FIELDS, "sources")
 _OBSERVATION_LABELS = {
     "status_unresolved": "primary_status_unresolved",
     "amount_missing": "primary_amount_missing",
@@ -49,19 +74,229 @@ def _manifest_path(store, ref):
     return path
 
 
+_open_libraries = ContextVar("open_libraries", default=None)
+
+
+@contextmanager
+def library_read_scope(*, index_dir=None):
+    """Share immutable indexes and verified member documents for one UI render."""
+    resources = ExitStack()
+    token = _open_libraries.set({"index_dir": index_dir, "resources": resources})
+    members = _locked_documents.set(OrderedDict())
+    documents = _browse_documents.set({"resources": resources} if index_dir is not None else None)
+    try:
+        yield
+    finally:
+        _browse_documents.reset(documents)
+        _locked_documents.reset(members)
+        _open_libraries.reset(token)
+        resources.close()
+
+
+def library_index_dir():
+    return (_open_libraries.get() or {}).get("index_dir")
+
+
+def default_library_index_dir():
+    """Return a trusted local directory for derived range/label indexes outside the data root."""
+    if configured := os.environ.get("HETU_INDEX_DIR"):
+        return Path(configured).expanduser()
+    if quant_root := os.environ.get("HETU_QUANT_ROOT"):
+        return Path(quant_root).expanduser() / "member-index"
+    return Path.home() / ".cache" / "hetu" / "member-index"
+
+
+def _auto_index_scope(store, ref):
+    if _open_libraries.get() is not None or not isinstance(ref, LibraryRef):
+        return nullcontext()
+    if ref.root.resolve() != store.root.resolve():
+        return nullcontext()
+    try:
+        size = _manifest_path(store, ref).stat().st_size
+    except OSError:
+        return nullcontext()
+    if size > 2 * _INDEX_BLOCK or size >= _RANGE_INDEX_MIN:
+        return library_read_scope(index_dir=default_library_index_dir())
+    return nullcontext()
+
+
+def loaded_library(store, ref):
+    indexes = _open_libraries.get()
+    if indexes is not None and ref.root.resolve() == store.root.resolve():
+        return indexes.get(_manifest_path(store, ref))
+    return None
+
+
+def _check_identity(document, ref):
+    if document["library_id"] != ref.library_id or Path(document["root"]).resolve() != ref.root.resolve():
+        raise SnapshotTamperedError("library identity does not match its reference")
+
+
 def load_library(store, ref):
     if ref.root.resolve() != store.root.resolve():
         from hetu_data.daily_migration import migrated_library
 
         if document := migrated_library(store, ref):
             return document
-    document = json.loads(_manifest_path(store, ref).read_text(encoding="utf-8"))
-    if document["library_id"] != ref.library_id or Path(document["root"]).resolve() != ref.root.resolve():
-        raise SnapshotTamperedError("library identity does not match its reference")
+    path = _manifest_path(store, ref)
+    indexes = _open_libraries.get()
+    if indexes is not None and path in indexes:
+        return indexes[path]
+    document = json.loads(path.read_text(encoding="utf-8"))
+    _check_identity(document, ref)
+    if indexes is not None:
+        indexes[path] = document
     return document
 
 
-def list_libraries(store, *, on_unreadable=None):
+_INDEX_BLOCK = 1024 * 1024
+_RANGE_INDEX_MIN = 64 * 1024**2
+_PARTITIONS = re.compile(rb', ?"table_files": ?\[')
+_REVISIONS = re.compile(rb'\], ?"revision_selections": ?\[')
+
+
+def _member_header(stream):
+    """Both published and packed manifests put the member locks before the index."""
+    prefix = bytearray()
+    while True:
+        start = max(0, len(prefix) - 32)
+        block = stream.read(_INDEX_BLOCK)
+        if not block:
+            break
+        if not prefix and b'"asset_snapshots":' not in block:
+            break
+        prefix.extend(block)
+        if marker := _PARTITIONS.search(prefix, start):
+            try:
+                header = json.loads(prefix[:marker.start()] + b"}")
+            except ValueError:
+                break
+            if "asset_snapshots" in header:
+                return header, marker.end()
+            break
+    return None
+
+
+def _library_decisions(stream, lower):
+    """Read back to the end of table_files, including markers split across blocks."""
+    end = stream.seek(0, 2)
+    blocks = []
+    while end > lower:
+        size = min(_INDEX_BLOCK, end - lower)
+        end -= size
+        stream.seek(end)
+        block = stream.read(size)
+        overlap = blocks[-1][:40] if blocks else b""
+        blocks.append(block)
+        if match := _REVISIONS.search(block + overlap):
+            tail = b"".join(reversed(blocks))
+            return json.loads(b"{" + tail[match.start() + 2:])
+    return None
+
+
+def library_metadata(store, ref, *, table=None):
+    """Read member locks and decisions, skipping the flat partition list on large libraries."""
+    if ref.root.resolve() != store.root.resolve():
+        return load_library(store, ref)
+    path = _manifest_path(store, ref)
+    indexes = _open_libraries.get()
+    key = ("metadata", path)
+    if indexes is not None:
+        if path in indexes:
+            return indexes[path]
+        if table == "calendar" and indexes.get("index_dir") and path.stat().st_size > 2 * _INDEX_BLOCK:
+            directory = _read_directory(
+                path, indexes, "library", lambda: _calendar_library(store, _read_metadata(store, ref, path)),
+            )
+            _check_identity(directory, ref)
+            return directory
+        if key in indexes and (table is None or ("indexed", path) in indexes):
+            return indexes[key]
+        if indexes.get("index_dir") and path.stat().st_size >= _RANGE_INDEX_MIN:
+            index = RangeIndex(path, indexes["index_dir"], indexes["resources"])
+            # Listing candidates and resolving names must not build every historical
+            # version. The first bounded query prepares the selected one.
+            if table in (None, "securities") and not index.target.is_file():
+                if key not in indexes:
+                    indexes[key] = _read_metadata(store, ref, path)
+                return indexes[key]
+            token = _locked_documents.set(None)
+            try:
+                document, members = index.open(
+                    lambda: indexes.get(key) or _read_metadata(store, ref, path),
+                    lambda asset: _index_member(store, asset),
+                )
+            finally:
+                _locked_documents.reset(token)
+            if document is None:
+                return load_library(store, ref)
+            _check_identity(document, ref)
+            indexes.setdefault("members", {}).update(members)
+        else:
+            document = _read_metadata(store, ref, path)
+        indexes["indexed", path] = True
+        indexes[key] = document
+        return document
+    return _read_metadata(store, ref, path)
+
+
+def _index_member(store, asset):
+    _, _, path, identity = _member_path(store, asset, None)
+    raw = _snapshot_document(path, asset["manifest_sha256"])
+    if _file_identity(path) != identity:
+        raise SnapshotTamperedError(f"manifest changed during indexing: {path}")
+    return identity, raw
+
+
+def _read_metadata(store, ref, path):
+    # Do not treat a partial index as a complete library. Old/non-standard encodings
+    # retain the general reader, including its identity and error checks.
+    if path.stat().st_size > 2 * _INDEX_BLOCK or path.stat().st_size >= _RANGE_INDEX_MIN:
+        with path.open("rb") as stream:
+            if parsed := _member_header(stream):
+                header, lower = parsed
+                _check_identity(header, ref)
+                decisions = _library_decisions(stream, lower)
+                if (decisions and not header.keys() & decisions.keys()
+                        and {"revision_selections", "source_policy", "sources"} <= decisions.keys()
+                        and all(asset.get("manifest_sha256") for asset in header["asset_snapshots"])):
+                    return {**header, **decisions}
+    return load_library(store, ref)
+
+
+def _library_label_fields(summary):
+    # Source lists are needed for actual grants and archive choices, not a version label.
+    if summary.stat().st_size > 16384:
+        with summary.open("rb") as file:
+            prefix = b""
+            for size in (512, 16384):
+                prefix += file.read(size - len(prefix))
+                if marker := re.search(rb', ?"sources": ?\[', prefix):
+                    try:
+                        return json.loads(prefix[:marker.start()] + b"}")
+                    except ValueError:
+                        break
+    return json.loads(summary.read_text(encoding="utf-8"))
+
+
+def _product_labels(document):
+    # The primary policy alone does not identify all archive products in a library.
+    labels = {key: document[key] for key in _LABEL_FIELDS}
+    labels["product_ids"] = sorted({source["product_id"] for source in document["sources"]})
+    return labels
+
+
+def _summary_product_labels(summary):
+    def build():
+        return _product_labels(json.loads(summary.read_text(encoding="utf-8")))
+
+    indexes = _open_libraries.get()
+    if indexes and indexes.get("index_dir"):
+        return _read_directory(summary, indexes, "label", build)
+    return build()
+
+
+def list_libraries(store, *, on_unreadable=None, labels_only=False, product_labels=False):
     output = []
     for path in sorted((store.root / "libraries").glob("*/manifest.json")):
         if path.parent.name.startswith("."):
@@ -70,12 +305,22 @@ def list_libraries(store, *, on_unreadable=None):
             ref = LibraryRef(path.parent.name, store.root)
             summary = _manifest_path(store, ref).with_name("summary.json")
             if summary.is_file() and not summary.is_symlink():
-                document = json.loads(summary.read_text(encoding="utf-8"))
+                if product_labels:
+                    document = _summary_product_labels(summary)
+                elif labels_only:
+                    document = _library_label_fields(summary)
+                else:
+                    document = json.loads(summary.read_text(encoding="utf-8"))
                 if document["library_id"] != ref.library_id:
                     raise SnapshotTamperedError("library summary does not match its reference")
+            elif product_labels:
+                document = _product_labels(library_metadata(store, ref))
             else:
-                document = load_library(store, ref)
-            output.append({key: document[key] for key in _SUMMARY})
+                document = library_metadata(store, ref) if labels_only else load_library(store, ref)
+            if product_labels:
+                output.append(document)
+            else:
+                output.append({key: document[key] for key in (_LABEL_FIELDS if labels_only else _SUMMARY)})
         except (OSError, KeyError, TypeError, ValueError, SnapshotTamperedError) as error:
             if on_unreadable is None:
                 raise
@@ -83,26 +328,274 @@ def list_libraries(store, *, on_unreadable=None):
     return output
 
 
+def registered_assets(store, ref, *, table=None):
+    """Read locked member declarations without decoding the published partition index."""
+    if document := loaded_library(store, ref):
+        return document["asset_snapshots"]
+    if ref.root.resolve() != store.root.resolve():
+        return load_library(store, ref)["asset_snapshots"]
+    path = _manifest_path(store, ref)
+    indexes = _open_libraries.get()
+    if table is not None and indexes and indexes.get("index_dir"):
+        return library_metadata(store, ref, table=table)["asset_snapshots"]
+    if indexes is not None and ("metadata", path) in indexes:
+        return indexes["metadata", path]["asset_snapshots"]
+    with path.open("rb") as file:
+        if parsed := _member_header(file):
+            header, _ = parsed
+            _check_identity(header, ref)
+            return header["asset_snapshots"]
+    return load_library(store, ref)["asset_snapshots"]
+
+
+def browse_tables(store, document, *, menu_members=None):
+    """Keep publication order, even when one member declares more tables than it supplies."""
+    if "table_files" in document:
+        return tuple(dict.fromkeys(row["table"] for row in document["table_files"]))
+    members = {(entry["root"], entry["snapshot_id"]) for entry in document["sources"]}
+    tables = {}
+    for asset in document["asset_snapshots"]:
+        declared = asset["tables"]
+        if (asset["root"], asset["snapshot_id"]) not in members or not set(declared) - tables.keys():
+            continue
+        if menu_members is not None:
+            menu_members.add((asset["root"], asset["snapshot_id"]))
+        if len(declared) == 1:
+            tables[declared[0]] = None
+        else:
+            _, _, member = _browse_member(store, asset, menu=True)
+            for entry in member["table_files"]:
+                if entry["table"] in declared:
+                    tables[entry["table"]] = None
+    return tuple(tables)
+
+
+def _calendar_library(store, document):
+    """Retain the calendar locks and decisions, plus the locks needed to reconstruct the table menu."""
+    if "table_files" in document:
+        return document
+    members = {(a["root"], a["snapshot_id"]) for a in document["asset_snapshots"] if "calendar" in a["tables"]}
+    browse_tables(store, document, menu_members=members)
+    assets = [a for a in document["asset_snapshots"] if (a["root"], a["snapshot_id"]) in members]
+    primary = (document["source_policy"] or {}).get("primary_product_id")
+    roots, sources = set(), []
+    for row in document["sources"]:
+        # archive_source_policy verifies its original basis once per primary root.
+        if row["product_id"] == primary and row["root"] not in roots:
+            roots.add(row["root"])
+        elif (row["root"], row["snapshot_id"]) not in members:
+            continue
+        sources.append(row)
+    return dict(
+        library_id=document["library_id"], root=document["root"], created_at=document.get("created_at"),
+        asset_snapshots=assets, sources=sources, source_policy=document["source_policy"],
+        revision_selections=[rule for rule in document["revision_selections"] if rule["table"] == "calendar"],
+    )
+
+
+def browse_products(store, document, table):
+    """Return the product menu for one table, without walking other tables' partitions."""
+    if "table_files" in document:
+        return sorted({row["product_id"] for row in document["table_files"] if row["table"] == table})
+    by_member = defaultdict(set)
+    for source in document["sources"]:
+        by_member[source["root"], source["snapshot_id"]].add(source["product_id"])
+    products = set()
+    for asset in document["asset_snapshots"]:
+        if table not in asset["tables"]:
+            continue
+        registered = by_member[asset["root"], asset["snapshot_id"]]
+        if registered <= products:
+            continue
+        if len(asset["tables"]) == 1:
+            products.update(registered)
+        else:
+            # Multiple tables can be bound to different products in this same member.
+            _, _, member = _browse_member(store, asset, menu=True)
+            products.update(row["product_id"] for row in member["table_files"] if row["table"] == table)
+    return sorted(products)
+
+
+def library_partitions(store, document, tables, codes, start, end):
+    """The flat index is a copy of the registered tables in hash-locked snapshots."""
+    if "table_files" in document:
+        for row in document["table_files"]:
+            if row["table"] in tables and _relevant(row, codes, start, end):
+                yield row
+        return
+    owners = {}
+    members = (_open_libraries.get() or {}).get("members", {})
+    for asset in document["asset_snapshots"]:
+        registered = set(asset["tables"]).intersection(tables)
+        if not registered:
+            continue
+        item = members.get((asset["root"], asset["snapshot_id"], asset.get("manifest_sha256")))
+        if item:
+            # Locate candidates just like the flat index. Both readers verify
+            # the selected member locks before consulting grants and data.
+            _, projected, index, number = item
+            files = index.partitions(
+                number, projected, codes or None, registered, lambda asset=asset: _locked_asset(store, asset)[2],
+            )
+        else:
+            key = asset["root"], asset.get("config_path")
+            if key not in owners:
+                owners[key] = _asset_owner(store, asset)
+            window = (start, end) if registered == {"calendar"} else None
+            _, _, member = _browse_member(store, asset, owner=owners[key], calendar_window=window, for_range=True)
+            if member is None:
+                continue
+            files = _partition_entries(member, codes or None, registered)
+        for row in files:
+            if row["table"] not in registered:
+                continue
+            entry = dict(row, root=asset["root"], snapshot_id=asset["snapshot_id"], partition=row.get("partition", ""))
+            if _relevant(entry, codes, start, end):
+                yield entry
+
+
 def _asset_owner(store, asset):
+    indexes = _open_libraries.get()
+    key = ("owner", id(store), asset["root"], asset.get("config_path"))
+    if indexes and indexes.get("index_dir") and key in indexes:
+        owner, stamp = indexes[key]
+        if _config_stamp(owner) == stamp:
+            return owner
     root = Path(asset["root"]).resolve(strict=True)
     config = Path(asset["config_path"]) if asset.get("config_path") else None
-    return store if root == store.root.resolve() and config is None else DataStore(root, config_path=config)
+    owner = store if root == store.root.resolve() and config is None else DataStore(root, config_path=config)
+    if indexes and indexes.get("index_dir"):
+        indexes[key] = owner, _config_stamp(owner)
+    return owner
 
 
-def _locked_asset(store, asset):
-    owner = _asset_owner(store, asset)
+def _config_stamp(owner):
+    try:
+        return _file_identity(owner._daily_config_path)
+    except FileNotFoundError:
+        return None
+
+
+def _member_path(store, asset, owner):
+    owner = _asset_owner(store, asset) if owner is None else owner
     ref = SnapshotRef(asset["snapshot_id"], owner.root)
     if Path(ref.snapshot_id).name != ref.snapshot_id or ref.snapshot_id.startswith("."):
         raise ValueError("invalid snapshot identifier")
-    base = (owner.root / "snapshots" / ref.snapshot_id).resolve()
+    parent = _resolved_directory(owner.root / "snapshots")
+    base = parent / ref.snapshot_id
+    if base.is_symlink():
+        base = base.resolve()
     path = base / "manifest.json"
-    if base.parent != (owner.root / "snapshots").resolve() or path.resolve() != path:
+    if base.parent != parent:
         raise ValueError("invalid snapshot reference")
-    if not path.is_file() or (
-        asset.get("manifest_sha256") is not None and _sha256(path) != asset["manifest_sha256"]
-    ):
+    identity = _regular_identity(path)
+    if identity is None:
+        if path.is_symlink():
+            raise ValueError("invalid snapshot reference")
         raise SnapshotTamperedError(f"locked snapshot manifest mismatch: {path}")
-    return owner, ref, owner.load_manifest(ref)
+    return owner, ref, path, identity
+
+
+def _locked_asset(store, asset, *, owner=None, calendar_only=False, for_range=False):
+    if for_range and not calendar_only:
+        return _browse_member(store, asset, owner=owner, for_range=True)
+    if calendar_only:
+        return _browse_member(store, asset, owner=owner, calendar_window=(date.min, date.max), for_scope=True)
+    owner, ref, path, _ = _member_path(store, asset, owner)
+    return owner, ref, _snapshot_document(path, asset.get("manifest_sha256"))
+
+
+_MEMBER_INDEX_MIN = 8 * 1024**2
+
+
+def _calendar_directory(document):
+    """Keep the original calendar partitions, publication clocks and source restrictions only."""
+    pairs = dict.fromkeys((row["table"], row["product_id"]) for row in document["table_files"])
+    items = []
+    for item in document.get("items", ()):
+        if item.get("table", "calendar") != "calendar":
+            continue
+        source = item.get("source", {})
+        items.append(dict(
+            product_id=item["product_id"], table="calendar", inherited_from=item.get("inherited_from"),
+            raw_files=[{"path": raw["path"]} for raw in item.get("raw_files", ())],
+            source={k: source[k] for k in ("allowed_fields", "allowed_operations", "allowed_uses", "allow_export",
+                                           "published_at", "obtained_at") if k in source},
+        ))
+    return dict(
+        menu=[dict(table=t, product_id=p) for t, p in pairs],
+        calendar=dict(mode=document.get("mode", "free"), items=items,
+                      table_files=[row for row in document["table_files"] if row["table"] == "calendar"]),
+    )
+
+
+def _read_directory(path, indexes, kind, build, *, digest=None):
+    """Bind derived metadata to this exact file and, for a member, its published SHA-256."""
+    file_id = _file_identity(path)
+    key = (kind, str(path), digest, file_id)
+    if key in indexes:
+        return indexes[key]
+    identity = sha256(b"calendar-v2:" + json.dumps(key).encode()).digest()
+    folder = indexes["index_dir"]
+    target = folder / (sha256(str(path).encode()).hexdigest() + f".{kind}-index")
+    try:
+        checksum, payload = target.read_bytes().split(b"\n", 1)
+        if checksum == sha256(identity + payload).hexdigest().encode():
+            indexes[key] = json.loads(payload)
+            return indexes[key]
+    except (OSError, ValueError):
+        pass
+    directory = build()
+    if _file_identity(path) != file_id:
+        raise SnapshotTamperedError(f"manifest changed during indexing: {path}")
+    if "table_files" in directory:  # Legacy library with no separable metadata.
+        return directory
+    indexes[key] = directory
+    payload = json.dumps(directory, separators=(",", ":")).encode()
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=folder) as tmp:
+            pending = Path(tmp) / target.name
+            pending.write_bytes(sha256(identity + payload).hexdigest().encode() + b"\n" + payload)
+            pending.replace(target)
+    except OSError:
+        # A read-only workbench may still query the verified original.
+        pass
+    return directory
+
+
+def _browse_member(store, asset, *, owner=None, menu=False, calendar_window=None, for_scope=False, for_range=False):
+    """Only range, menu and permission readers can use projected documents."""
+    owner, ref, path, identity = _member_path(store, asset, owner)
+    indexes = _open_libraries.get()
+    digest = asset.get("manifest_sha256")
+    if indexes and (menu or for_scope or for_range) and (for_range or not calendar_window):
+        item = indexes.get("members", {}).get((asset["root"], ref.snapshot_id, digest))
+        if item and item[0] == identity:
+            identity, projected, index, number = item
+
+            def partitions(codes, tables):
+                return index.partitions(number, projected, codes, tables, lambda: _snapshot_document(path, digest))
+
+            document = dict(projected, _partitions=partitions)
+            _browse_documents.get()["ranges", path] = identity, document
+            _browse_documents.get()["verified", path.parent] = index
+            return owner, ref, document
+    if (indexes and indexes.get("index_dir") and digest and "calendar" in asset["tables"]
+            and (menu or calendar_window) and identity[2] >= _MEMBER_INDEX_MIN):
+        directory = _read_directory(
+            path, indexes, "calendar", lambda: _calendar_directory(_snapshot_document(path, digest)), digest=digest,
+        )
+        if menu:
+            return owner, ref, {"table_files": directory["menu"]}
+        document = directory["calendar"]
+        if not any(_relevant(row, (), *calendar_window) for row in document["table_files"]):
+            if not for_scope:
+                return owner, ref, None
+            return owner, ref, dict(document, _calendar_files=document["table_files"])
+        _browse_documents.get()["calendar", path] = identity, document
+        return owner, ref, document
+    return owner, ref, _snapshot_document(path, digest)
 
 
 def _safe_evidence(owner, evidence_ref):
@@ -214,7 +707,7 @@ def _accepted_exception_sources(store, document, scope):
             break
         origin = ancestor
     if "accepted_exception_sources" not in origin:
-        if "asset_snapshots" not in origin:
+        if "table_files" not in origin:
             origin = load_library(store, LibraryRef(origin["library_id"], store.root))
         return _daily_registrations(origin)
     return {tuple(source) for source in origin["accepted_exception_sources"]}
@@ -422,9 +915,19 @@ def _product_read_scope(owner, product_id, *, codes, start, end):
             return None
         start, end = max(start, date.fromisoformat(left)), min(end, date.fromisoformat(right))
         if codes is not None:
-            markets = set(grant.get("markets", ()))
-            codes = tuple(code for code in grant.get("codes", ())
-                          if code.rsplit(".", 1)[-1] in markets and (not codes or code in codes))
+            # The same on-disk grant can cover thousands of snapshots. Intersect
+            # it once per render and requested set, preserving the grant's order.
+            # _grant reads the current file identity on every call.
+            cache = _browse_documents.get()
+            key = ("codes", id(grant), tuple(codes))
+            if cache is not None and key in cache:
+                _, codes = cache[key]
+            else:
+                markets, requested = set(grant.get("markets", ())), set(codes)
+                codes = tuple(code for code in grant.get("codes", ())
+                              if (not requested or code in requested) and code.rsplit(".", 1)[-1] in markets)
+                if cache is not None:
+                    cache[key] = grant, codes
             if not codes:
                 return None
     return (codes, start, end) if start <= end else None
@@ -439,9 +942,26 @@ def read_scoped_product(owner, ref, name, *, codes, start, end, columns, product
     return owner.read_range(ref, name, codes=codes or (), start=start, end=end, columns=columns, product_id=product_id)
 
 
+def _public_range_fields(frame, columns, field_rights):
+    if frame.empty or not any(fields is not None for fields in field_rights.values()):
+        return columns
+    disclosed = set()
+    for key, rows in frame.groupby([*_PROVENANCE, "product_id"], sort=False):
+        permitted = field_rights.get(key)
+        fields = set(columns) if permitted is None else {
+            column for column in columns if ("code" if column == "supplier_code" else column) in permitted
+        }
+        disclosed.update(fields)
+        for column in set(columns) - fields:
+            if column in frame:
+                frame.loc[rows.index, column] = None
+    return tuple(column for column in columns if column in disclosed)
+
+
 def _read_library_range(
     store, manifest, name, *, codes, start, end, columns, product_id=None, products_by_asset=None, browse_limits=None,
-    browse_fields=None, project=False,
+    browse_fields=None, project=False, operation="read", permitted_fields_out=None, public=False,
+    calendar_markets=False,
 ):
     schema = TABLE_SCHEMAS.get(name)
     if not schema or not columns or not set(columns).issubset((*schema["columns"], *_PROVENANCE)):
@@ -452,35 +972,55 @@ def _read_library_range(
         return _read_migrated_library(store, manifest, name, codes=codes, start=start, end=end,
                                       columns=columns, product_id=product_id, products_by_asset=products_by_asset)
     frames = []
+    field_rights = permitted_fields_out if permitted_fields_out is not None else {}
+    replacements = revision_replacements(manifest["revision_selections"], name) if operation == "download" else set()
     masked_replacements = (
         revision_replacements(manifest["revision_selections"], name)
         if browse_fields is not None and name == "calendar" else set()
     )
-    eligible = {
-        (row["root"], row["snapshot_id"]) for row in manifest["table_files"]
-        if row["table"] == name and (product_id is None or row["product_id"] == product_id)
-        and _relevant(row, codes, start, end)
-    }
+    enforce_rights = browse_fields is None and products_by_asset is None
+    eligible_products = {}
+    for row in library_partitions(store, manifest, (name,), codes, start, end):
+        if product_id is not None and row["product_id"] != product_id:
+            continue
+        eligible_products.setdefault((row["root"], row["snapshot_id"]), set()).add(row["product_id"])
     for asset in manifest["asset_snapshots"]:
         key = asset["root"], asset["snapshot_id"]
-        if key not in eligible:
+        if key not in eligible_products:
             continue
-        products = ((product_id,) if products_by_asset is None else
-                    tuple(pid for pid in products_by_asset.get(key, ()) if product_id is None or pid == product_id))
+        if enforce_rights:
+            products = tuple(sorted(eligible_products[key]))
+        else:
+            products = ((product_id,) if products_by_asset is None else
+                        tuple(pid for pid in products_by_asset.get(key, ()) if product_id is None or pid == product_id))
         if not products:
             continue
-        owner, ref, _ = _locked_asset(store, asset)
+        owner, ref, doc = _locked_asset(store, asset, for_range=True)
         for pid in products:
             read_columns = tuple(schema["columns"])
             coordinates = {"product_id", "source_ref", *_PROVENANCE}
             readable = True
-            if browse_fields is not None:
+            allowed_fields = None
+            if enforce_rights:
+                try:
+                    readable, allowed_fields = product_query_rights(owner, doc, name, pid, operation=operation)
+                except AccessDenied:
+                    if operation != "download":
+                        raise
+                    continue
+                if not readable and (*key, pid) not in replacements:
+                    continue
+                if readable:
+                    field_rights[(str(owner.root.resolve()), ref.snapshot_id, pid)] = allowed_fields
+                    if asset.get("original_root"):
+                        field_rights[(asset["original_root"], ref.snapshot_id, pid)] = allowed_fields
+            elif browse_fields is not None:
                 allowed = browse_fields.get((*key, name, pid))
                 readable = allowed is not None and set(columns) - coordinates <= allowed
                 if not readable and (allowed is None or (*key, pid) not in masked_replacements):
                     continue
             if not readable:
-                read_columns = ("date", "product_id")
+                read_columns = tuple(f for f in ("code", "date", "ex_date", "product_id") if f in schema["columns"])
             elif project or browse_fields is not None:
                 revision_keys = {"code", "date", "ex_date"}
                 read_columns = tuple(field for field in read_columns if field in coordinates | revision_keys
@@ -496,10 +1036,16 @@ def _read_library_range(
                     continue
                 frame = read_scoped_product(owner, ref, name, codes=requested_codes, start=left, end=right,
                                             columns=read_columns, product_id=pid)
+            if enforce_rights and allowed_fields is not None:
+                frame = _mask_product_frame(frame, allowed_fields)
             if not frame.empty:
+                if calendar_markets:
+                    frame["_calendar_product_markets"] = [_calendar_product_markets(owner, pid)] * len(frame)
                 frames.append(frame.assign(
                     source_root=str(owner.root.resolve()), snapshot_id=ref.snapshot_id, _readable=readable,
                 ))
+    if calendar_markets:
+        columns = (*columns, "_calendar_product_markets")
     if not frames:
         return pd.DataFrame({
             column: pd.Series(dtype="float64" if query_column(name, column).startswith("TRY_CAST") else "object")
@@ -507,14 +1053,20 @@ def _read_library_range(
         })
     merged = _select_revisions(pd.concat(frames, ignore_index=True), name, manifest["revision_selections"])
     merged = merged.loc[merged["_readable"]]
+    included = set(merged.snapshot_id)
     for asset in manifest["asset_snapshots"]:
-        if asset.get("original_root"):
+        if asset.get("original_root") and asset["snapshot_id"] in included:
             relocated = merged.source_root.eq(asset["root"]) & merged.snapshot_id.eq(asset["snapshot_id"])
             merged.loc[relocated, "source_root"] = asset["original_root"]
     fact_columns = [c for c in schema["columns"] if c != "source_ref" and c in merged]
     order = [column for column in ("code", "date", "ex_date", "product_id", *_PROVENANCE, "source_ref")
              if column in merged]
-    return merged.drop_duplicates(fact_columns).sort_values(order).reindex(columns=columns).reset_index(drop=True)
+    if calendar_markets:
+        fact_columns.append("_calendar_product_markets")
+    merged = merged.sort_values(order)
+    if public:
+        columns = _public_range_fields(merged, columns, field_rights)
+    return merged.drop_duplicates(fact_columns).reindex(columns=columns).reset_index(drop=True)
 
 
 def _read_migrated_library(store, document, table, *, codes, start, end, columns, product_id=None,
@@ -618,8 +1170,9 @@ def _read_archive_factors(store, document, *, codes, start, end, columns, produc
                             raise ValueError("conflicting archive factor aliases")
                         aliases[key] = supplier
                         suppliers.add(supplier)
+    rights = {}
     factors = _read_library_range(store, document, "adjustment_factors", codes=tuple(set(codes) | suppliers),
-                                  start=start, end=end, columns=allowed[:-1])
+                                  start=start, end=end, columns=allowed[:-1], permitted_fields_out=rights)
     factors["supplier_code"] = factors.code
     native = factors[factors.code.isin(codes)]
     present = set(native[["code", "date"]].itertuples(index=False, name=None))
@@ -638,7 +1191,9 @@ def _read_archive_factors(store, document, *, codes, start, end, columns, produc
     result = pd.concat([native, *mapped], ignore_index=True) if mapped else native
     if product_id is not None:
         result = result[result.product_id.eq(product_id)]
-    return result.sort_values(["code", "date", "product_id"]).loc[:, list(columns)].reset_index(drop=True)
+    result = result.sort_values(["code", "date", "product_id"]).copy()
+    columns = _public_range_fields(result, columns, rights)
+    return result.loc[:, list(columns)].reset_index(drop=True)
 
 
 def read_library_range(store, ref, name, *, codes, start, end, columns, product_id=None, archive_factors=False):
@@ -649,17 +1204,24 @@ def read_library_range(store, ref, name, *, codes, start, end, columns, product_
             store, ref, name, codes=codes, start=start, end=end, columns=columns,
             purpose="daily_archive", product_id=product_id,
         )["rows"]
-    document = load_library(store, ref)
-    if archive_factors:
-        if name != "adjustment_factors":
-            raise ValueError("archive factor aliases apply only to adjustment factors")
-        return _read_archive_factors(store, document, codes=codes, start=start, end=end, columns=columns,
-                                     product_id=product_id)
-    return _read_library_range(store, document, name, codes=codes, start=start, end=end, columns=columns,
-                               product_id=product_id)
+    with _auto_index_scope(store, ref):
+        use_metadata = bool(library_index_dir())
+        if not use_metadata and ref.root.resolve() == store.root.resolve():
+            try:
+                use_metadata = _manifest_path(store, ref).stat().st_size > 2 * _INDEX_BLOCK
+            except OSError:
+                use_metadata = False
+        document = library_metadata(store, ref, table=name) if use_metadata else load_library(store, ref)
+        if archive_factors:
+            if name != "adjustment_factors":
+                raise ValueError("archive factor aliases apply only to adjustment factors")
+            return _read_archive_factors(store, document, codes=codes, start=start, end=end, columns=columns,
+                                         product_id=product_id)
+        return _read_library_range(store, document, name, codes=codes, start=start, end=end, columns=columns,
+                                   product_id=product_id, public=True)
 
 
-def _archive_query_primary_bars(bars, gaps, policy, differences):
+def _archive_query_primary_bars(bars, gaps, policy, differences, *, retain_equal_primary=False):
     discarded = []
     protected = gaps[gaps.reason.eq("conflicting_trade_evidence")]
     for code, frame in bars[bars.code.isin(policy["codes"])].groupby("code"):
@@ -674,9 +1236,10 @@ def _archive_query_primary_bars(bars, gaps, policy, differences):
             matches = frame[frame.date.eq(result["date"])]
             primary = matches[matches.product_id.eq(result["primary_product_id"])]
             first = primary.index[0]
-            discarded.extend(matches.index.difference([first]))
+            keep = primary.index if retain_equal_primary else [first]
+            discarded.extend(matches.index.difference(keep))
             if result["canonical_volume_shares"] is not None:
-                bars.loc[first, "volume_shares"] = result["canonical_volume_shares"]
+                bars.loc[keep, "volume_shares"] = result["canonical_volume_shares"]
         differences.extend(chosen)
     return bars.drop(index=discarded).reset_index(drop=True)
 
@@ -758,8 +1321,29 @@ def query_library(store, ref, *, codes, start, end, markets=(), columns=ARCHIVE_
             table: [[root, snapshot, sorted(products)] for (root, snapshot), products in sorted(assets.items())]
             for table, assets in sorted(auxiliary_products.items())
         }
-    manifest = load_library(store, ref)
+    with _auto_index_scope(store, ref):
+        return _query_library_body(
+            store, ref, selection=selection, codes=codes, start=start, end=end, markets=markets,
+            columns=columns, predicates=predicates, daily_products=daily_products,
+            auxiliary_products=auxiliary_products, browse_limits=browse_limits,
+            browse_fields=browse_fields, _scoped_bars=_scoped_bars, operation=operation,
+        )
+
+
+def _query_library_body(
+    store, ref, *, selection, codes, start, end, markets, columns, predicates,
+    daily_products, auxiliary_products, browse_limits, browse_fields, _scoped_bars, operation,
+):
+    use_metadata = _scoped_bars is not None or bool(library_index_dir())
+    if not use_metadata and ref.root.resolve() == store.root.resolve():
+        try:
+            use_metadata = _manifest_path(store, ref).stat().st_size > 2 * _INDEX_BLOCK
+        except OSError:
+            use_metadata = False
+    manifest = library_metadata(store, ref, table="daily_bars") if use_metadata else load_library(store, ref)
     selected = tuple(code for code in codes if not markets or code.rsplit(".", 1)[-1] in markets)
+
+    permitted_bars = {}
 
     def read(table, fields, product_id=None, *, subjects=None):
         codes_to_read = selected if subjects is None else subjects
@@ -770,9 +1354,22 @@ def query_library(store, ref, *, codes, start, end, markets=(), columns=ARCHIVE_
             store, manifest, table, codes=codes_to_read, start=start, end=end, columns=fields,
             product_id=product_id, products_by_asset=products, browse_limits=browse_limits, browse_fields=browse_fields,
             project=table == "securities",
+            operation=operation if table == "daily_bars" else "read",
+            permitted_fields_out=permitted_bars if table == "daily_bars" else None,
+            calendar_markets=table == "calendar",
         )
 
     bars = read("daily_bars", (*ARCHIVE_COLUMNS, *_PROVENANCE)) if _scoped_bars is None else _scoped_bars
+    export_allowed = True
+    if operation == "download" and _scoped_bars is None and daily_products is None:
+        export_allowed = bool(permitted_bars)
+        if not export_allowed:
+            return dict(
+                selection=selection, status="limited", bars=pd.DataFrame(columns=columns),
+                gaps=pd.DataFrame(), auxiliary_limits=[], sources=manifest["sources"],
+                source_differences=[], primary_observations=[], status_differences=[],
+                accepted_exceptions=[], prior_status_acceptances=[], export_allowed=False,
+            )
     policy = archive_source_policy(manifest)
     source_exit_rule = bool(policy and policy.get("tushare_delist_date_exclusive") is True)
     policy_days = policy.get("object_days", ()) if policy else ()
@@ -849,16 +1446,29 @@ def query_library(store, ref, *, codes, start, end, markets=(), columns=ARCHIVE_
         if not observation_gaps.empty:
             gaps = pd.concat([gaps, observation_gaps], ignore_index=True)
     status = "limited" if has_blocking_gap or auxiliary_limits or observations else manifest["status"]
-    filtered = filter_bars(bars, columns=tuple(c for c in columns if c not in _PROVENANCE), predicates=predicates)
     provenance = list(_PROVENANCE)
     if _scoped_bars is not None and "_quote_source" in bars:
         provenance.append("_quote_source")
-    return dict(selection=selection, status=status, bars=filtered.join(bars[provenance]),
+    if _scoped_bars is None and daily_products is None and permitted_bars:
+        output_bars = _project_permitted_bars(
+            bars,
+            permitted_bars,
+            columns,
+            predicates,
+            key_fn=lambda row: (row["source_root"], row["snapshot_id"], row["product_id"]),
+            include_provenance=True,
+            provenance_columns=tuple(provenance),
+        )
+    else:
+        filtered = filter_bars(bars, columns=tuple(c for c in columns if c not in _PROVENANCE), predicates=predicates)
+        output_bars = filtered.join(bars[provenance])
+    return dict(selection=selection, status=status, bars=output_bars,
                 gaps=gaps, auxiliary_limits=auxiliary_limits, sources=manifest["sources"],
                 source_differences=differences, primary_observations=observations,
                 status_differences=status_differences,
                 accepted_exceptions=[entry for key, entry in accepted.items() if key not in field_issues],
-                prior_status_acceptances=[entry for key, entry in accepted.items() if key in field_issues])
+                prior_status_acceptances=[entry for key, entry in accepted.items() if key in field_issues],
+                export_allowed=export_allowed if operation == "download" else None)
 
 
 def _sql_nodes(value):
@@ -920,17 +1530,23 @@ def query_library_sql(store, selection, sql, parameters=()):
         return conn.execute(sql, parameters).df()
 
 
-def selected_snapshot_assets(store, source, table):
-    """Yield locked owners, snapshots and manifests for a registered table."""
+def selected_snapshot_assets(store, source, table, *, calendar_window=None, for_scope=False, members=None):
+    """Yield locked members. Scope readers need only product declarations and bounded range access."""
     if isinstance(source, SnapshotRef):
         if (source.root.resolve() != store.root.resolve() or Path(source.snapshot_id).name != source.snapshot_id
                 or source.snapshot_id.startswith(".")):
             raise ValueError("invalid snapshot selection")
         yield store, source, store.load_manifest(source)
         return
-    for asset in load_library(store, source)["asset_snapshots"]:
+    for asset in library_metadata(store, source, table=table if calendar_window else None)["asset_snapshots"]:
+        if members is not None and (asset["root"], asset["snapshot_id"]) not in members:
+            continue
         if table in asset["tables"]:
-            yield _locked_asset(store, asset)
+            owner, ref, member = _browse_member(
+                store, asset, calendar_window=calendar_window if table == "calendar" else None, for_scope=for_scope,
+            )
+            if member is not None:
+                yield owner, ref, member
 
 
 def _close_evidence(owner, ref, document, *, products, start, end):

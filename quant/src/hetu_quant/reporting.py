@@ -201,30 +201,37 @@ def _nested_ranking(root, release):
     return directory, definition
 
 
-def require_after_close_download(result):
+def require_after_close_download(result, *, display=None):
+    from contextlib import nullcontext
+
+    from hetu_data.library import _open_libraries, library_read_scope
+
     from hetu_quant.after_close import _frozen_after_close, _reopen_legacy_observations, read_after_close
 
-    display = read_after_close(result)
-    _require_visible_observations(display)
-    frozen = _frozen_after_close(result)
-    queue = [frozen]
-    checked = set()
-    while queue:
-        release = queue.pop()
-        identifier = release["result_id"]
-        if identifier in checked:
-            continue
-        checked.add(identifier)
-        _, ranking = _nested_ranking(result.root, release)
-        _require_source_download(release, ranking)
-        if release is not frozen and release["source"]["kind"] != "daily":
-            _reopen_legacy_observations(release)
-            _require_visible_observations(release)
-        for dependency in (release.get("revision_of"), (release.get("previous") or {}).get("result_id")):
-            if dependency:
-                queue.append(_frozen_after_close(ResultRef(dependency, result.root, "limited")))
+    scope = nullcontext() if _open_libraries.get() is not None else library_read_scope()
+    with scope:
+        if display is None:
+            display = read_after_close(result)
+        _require_visible_observations(display)
+        frozen = _frozen_after_close(result)
+        queue = [frozen]
+        checked = set()
+        while queue:
+            release = queue.pop()
+            identifier = release["result_id"]
+            if identifier in checked:
+                continue
+            checked.add(identifier)
+            _, ranking = _nested_ranking(result.root, release)
+            _require_source_download(release, ranking)
+            if release is not frozen and release["source"]["kind"] != "daily":
+                _reopen_legacy_observations(release)
+                _require_visible_observations(release)
+            for dependency in (release.get("revision_of"), (release.get("previous") or {}).get("result_id")):
+                if dependency:
+                    queue.append(_frozen_after_close(ResultRef(dependency, result.root, "limited")))
 
-    return display
+        return display
 
 
 def _require_visible_observations(display):

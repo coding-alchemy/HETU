@@ -7,14 +7,22 @@
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
+from functools import cache
 
 from hetu_data.browse import IDENTITY_NAME_TABLES, BrowseSelection, identity_candidates
-from hetu_data.library import list_libraries, load_library, revision_replacements, selected_snapshot_assets
+from hetu_data.library import (
+    _asset_owner,
+    _locked_asset,
+    library_metadata,
+    list_libraries,
+    registered_assets,
+)
 from hetu_data.models import LibraryRef, SnapshotRef
-from hetu_data.store import TABLE_SCHEMAS
+from hetu_data.store import TABLE_SCHEMAS, SnapshotTamperedError
 
 from .catalog import get_factor
 from .core import CN, FactorRequest, close_cutoff, resolve_request
+from .series import effective_session, session_request
 from .sources import (
     MOMENTUM_PRICE_FACTORS,
     _daily_window_size,
@@ -28,10 +36,10 @@ from .sources import (
     _table_products,
     applicable_sector_proxies,
     calendar_market,
-    calendar_records,
     calendar_witnesses,
+    factor_assets,
+    local_calendar_rows,
     product_scope,
-    read_calendar_product,
     select_versions,
 )
 
@@ -41,11 +49,31 @@ SUGGESTION_LIMIT = 10
 # 没有证券名录时，可以证明对象存在的业务事实表。
 BUSINESS_IDENTITY_TABLES = ("daily_bars", "market_cap", "financial_reports", "corporate_actions", "index_bars")
 _FIELD_LABELS = {
+    "calendar": "交易日历",
+    "daily_bars": "日线行情",
+    "index_bars": "指数日线",
+    "financial_reports": "财务报告",
+    "close": "可比收盘价",
     "close_raw": "收盘价",
     "open_raw": "开盘价",
+    "high_raw": "最高价",
+    "low_raw": "最低价",
+    "volume_shares": "成交量",
     "amount_cny": "成交额",
     "market_cap_cny": "总市值",
     "net_profit_ex": "扣非净利润",
+    "memberships": "成员名单或覆盖范围",
+    "corporate_actions": "分红送转等公司行动",
+    "action_coverage": "公司行动的覆盖凭据",
+    "event_coverage": "事项查询的覆盖凭据",
+    "security_status": "开市、停牌等状态",
+    "return_interval": "收益的起止日",
+    "return_basis": "收益口径",
+    "currency": "币种或换算凭据",
+    "unit": "计量单位",
+    "benchmark": "比较基准",
+    "nav": "基金净值",
+    "window": "统计窗口",
 }
 
 
@@ -58,11 +86,13 @@ class Selection:
     gaps: tuple[dict, ...]
 
 
-def published_sources(store) -> tuple[LocalSource, ...]:
+def published_sources(store, *, libraries=None) -> tuple[LocalSource, ...]:
     """当前数据根已发布的固定库与独立快照。"""
+    if libraries is None:
+        libraries = list_libraries(store, on_unreadable=lambda name, error: None)
     sources = [
         LibraryRef(summary["library_id"], store.root)
-        for summary in list_libraries(store, on_unreadable=lambda name, error: None)
+        for summary in libraries
     ]
     snapshots = store.root / "snapshots"
     if snapshots.is_dir():
@@ -71,6 +101,51 @@ def published_sources(store) -> tuple[LocalSource, ...]:
                 continue
             sources.append(SnapshotRef(child.name, store.root))
     return tuple(sources)
+
+
+def sources_with_factor_access(store, sources, *, cancelled):
+    """Check possible research access using only current permissions and locked asset metadata."""
+    @cache
+    def owner_for(root, config_path):
+        return _asset_owner(store, {"root": root, "config_path": config_path})
+
+    def has_access(owner, manifest, tables):
+        return any(_permitted_products(owner, manifest, table, PURPOSE) for table in tables)
+
+    @cache
+    def member_allowed(root, config_path, snapshot_id, digest, tables):
+        owner = owner_for(root, config_path)
+        _, _, manifest = _locked_asset(store, {
+            "snapshot_id": snapshot_id, "manifest_sha256": digest,
+        }, owner=owner)
+        return has_access(owner, manifest, tables)
+
+    allowed, unavailable = [], []
+    for source in sources:
+        if cancelled():
+            break
+        try:
+            if isinstance(source, LibraryRef):
+                readable = False
+                for asset in registered_assets(store, source):
+                    if cancelled():
+                        break
+                    if member_allowed(
+                        asset["root"], asset.get("config_path"), asset["snapshot_id"], asset.get("manifest_sha256"),
+                        tuple(asset["tables"]),
+                    ):
+                        readable = True
+                        break
+            else:
+                manifest = store.load_manifest(source)
+                tables = {row["table"] for row in manifest["table_files"]}
+                readable = has_access(store, manifest, tables)
+        except (OSError, ValueError, KeyError, SnapshotTamperedError):
+            unavailable.append(source)
+            continue
+        if readable:
+            allowed.append(source)
+    return tuple(allowed), tuple(unavailable)
 
 
 def _source_id(source):
@@ -89,7 +164,7 @@ def _asset_stamp(owner, ref, manifest, table, product):
 def _publication_stamp(store, source):
     """库与快照统一为可比较的带时区时间；无法解析时返回 None。"""
     if isinstance(source, LibraryRef):
-        return _public_instant(load_library(store, source).get("created_at"))
+        return _public_instant(library_metadata(store, source).get("created_at"))
     manifest = store.load_manifest(source)
     stamps = [
         _public_instant(item.get("source", {}).get("obtained_at")) for item in manifest.get("items", ())
@@ -97,7 +172,7 @@ def _publication_stamp(store, source):
     return max((stamp for stamp in stamps if stamp is not None), default=None)
 
 
-def _label(field):
+def input_field_label(field):
     return _FIELD_LABELS.get(field, field)
 
 
@@ -109,7 +184,7 @@ def _label(field):
 def _identity_scopes(store, source, upper):
     scopes = []
     for table in IDENTITY_NAME_TABLES:
-        for owner, ref, manifest in selected_snapshot_assets(store, source, table):
+        for owner, ref, manifest in factor_assets(store, source, table):
             for product in sorted(_table_products(manifest, table)):
                 scope = product_scope(
                     owner, ref, manifest, table=table, product_id=product, purpose=PURPOSE, subjects=(),
@@ -166,7 +241,7 @@ def _business_identity(store, sources, needle, *, day, cutoff, found):
         for table in BUSINESS_IDENTITY_TABLES:
             columns = TABLE_SCHEMAS[table]["columns"]
             wanted = tuple(field for field in ("code", "date", "available_at") if field in columns)
-            for owner, ref, manifest in selected_snapshot_assets(store, source, table):
+            for owner, ref, manifest in factor_assets(store, source, table):
                 for product in sorted(_table_products(manifest, table)):
                     scope = product_scope(
                         owner, ref, manifest, table=table, product_id=product, purpose=PURPOSE, subjects=(),
@@ -210,7 +285,7 @@ def _granted_identity(store, sources, needle, found):
     """只有授权名单而没有任何身份登记或业务事实时，保持未确认。"""
     for source in sources:
         for table in (*IDENTITY_NAME_TABLES, *BUSINESS_IDENTITY_TABLES):
-            for owner, ref, manifest in selected_snapshot_assets(store, source, table):
+            for owner, ref, manifest in factor_assets(store, source, table):
                 for product in sorted(_table_products(manifest, table)):
                     if owner.product(product).get("fee_class") != "paid":
                         continue
@@ -270,24 +345,14 @@ def match_objects(store, sources, needle, *, day, cutoff):
 # ---------------------------------------------------------------------------
 
 
-def _closed_days(store, source, upper, limit, subjects, *, closed_only=True):
+def _closed_days(store, source, upper, limit, subjects, *, closed_only=True, known=None):
     """各对象已证收盘交易日，以及截止前仍待证的日期。
 
     手选观察日的预告不需要等到收盘：closed_only=False 保留该截止前已知开市、
     但尚未收盘的观察日；实际能否取价仍由生产计算核对。
     """
-    revisions = () if isinstance(source, SnapshotRef) else load_library(store, source)["revision_selections"]
-    replacements = revision_replacements(revisions, "calendar")
-    records = []
-    for owner, ref, manifest in selected_snapshot_assets(store, source, "calendar"):
-        for product in sorted(_permitted_products(owner, manifest, "calendar", PURPOSE)):
-            records.extend(
-                read_calendar_product(
-                    owner, ref, manifest, product, PURPOSE, date.min, limit, upper,
-                    replacement=(str(owner.root.resolve()), ref.snapshot_id, product) in replacements,
-                )
-            )
-    known = calendar_records(records, upper, revisions)
+    if known is None:
+        known = local_calendar_rows(store, source, PURPOSE, date.min, limit, upper)
     per_subject, classified, conflicting = {}, set(), set()
     for code in subjects:
         witnesses = calendar_witnesses(known, calendar_market(code))
@@ -364,7 +429,7 @@ def _daily_rows(store, source, subjects, required, start, end):
     """
     rows, values, proofs_at = {}, {}, {}
     restricted, denied, unregistered = [], [], []
-    for owner, ref, manifest in selected_snapshot_assets(store, source, "daily_bars"):
+    for owner, ref, manifest in factor_assets(store, source, "daily_bars"):
         products = sorted(_table_products(manifest, "daily_bars"))
         permitted_any, read_any = False, False
         for product in products:
@@ -425,7 +490,7 @@ def _daily_rows(store, source, subjects, required, start, end):
 def _index_rows(store, source, subjects, start, end):
     """Read the native quote and its registered price-index basis together."""
     rows = []
-    for owner, ref, manifest in selected_snapshot_assets(store, source, "index_bars"):
+    for owner, ref, manifest in factor_assets(store, source, "index_bars"):
         for product in sorted(_table_products(manifest, "index_bars")):
             scope = product_scope(
                 owner, ref, manifest, table="index_bars", product_id=product, purpose=PURPOSE,
@@ -455,7 +520,7 @@ def _index_rows(store, source, subjects, start, end):
 def _cap_rows(store, source, subjects, start, end):
     rows, values, proofs_at = {}, {}, {}
     restricted, denied, unregistered = [], [], []
-    for owner, ref, manifest in selected_snapshot_assets(store, source, "market_cap"):
+    for owner, ref, manifest in factor_assets(store, source, "market_cap"):
         products = sorted(_table_products(manifest, "market_cap"))
         permitted_any, read_any = False, False
         for product in products:
@@ -511,10 +576,10 @@ def _field_provable(proofs_at, key, field, cutoff):
     return any(moment <= cutoff for moment in proofs_at.get(key, {}).get(field, ()))
 
 
-def _report_basis(store, source, subjects, cutoff):
+def _report_basis(store, source, subjects, cutoff, supplements):
     """截至该日截止已公开的适用财报。"""
     latest = None
-    for owner, ref, manifest in selected_snapshot_assets(store, source, "financial_reports"):
+    for owner, ref, manifest in factor_assets(store, source, "financial_reports"):
         for product in sorted(_table_products(manifest, "financial_reports")):
             wanted = ("code", "report_period", "available_at")
             scope = product_scope(
@@ -543,6 +608,17 @@ def _report_basis(store, source, subjects, cutoff):
                 if latest is None or (entry["period"], moment) > (latest["period"], latest["_moment"]):
                     entry["_moment"] = moment
                     latest = entry
+    for row in select_versions(supplements, cutoff, table="financial_reports"):
+        if row.get("code") not in subjects:
+            continue
+        period = _period_from_raw(row.get("period") or row.get("report_period"))
+        moment = _public_instant(row.get("available_at"))
+        if period and moment and (latest is None or (period, moment) > (latest["period"], latest["_moment"])):
+            latest = dict(
+                kind="disclosure", subject=row["code"], period=period, _moment=moment,
+                published_at=str(row["available_at"]), snapshot_id=row["snapshot_id"],
+                source_root=row["source_root"], product_id=row["product_id"],
+            )
     if latest:
         latest.pop("_moment", None)
     return latest
@@ -580,7 +656,22 @@ def _candidate(store, source, definition, query, dependencies, limit, upper, *, 
     basis, gaps = [], []
     for code in subjects:
         basis.append(dict(kind="object", subject=code, market=calendar_market(code)))
-    closed, pending = _closed_days(store, source, upper, limit, quote_codes)
+    rule = _rule(definition, dependencies)
+    requested_day = limit
+    known = local_calendar_rows(store, source, PURPOSE, date.min, limit, upper)
+    if manual_day and rule != "announcement":
+        codes = (*subjects, benchmark) if (benchmark := query.parameters.get("benchmark")) else subjects
+        markets = {calendar_market(quote_for(code, str(limit))) for code in codes}
+        manual = replace(query, trade_date=limit, cutoff=upper)
+        effective = effective_session(manual, {market: calendar_witnesses(known, market) for market in markets})
+        if effective and effective < limit:
+            limit = effective
+            fixed_cutoff = upper = session_request(manual, limit).cutoff
+            basis.append(dict(kind="effective_session", day=str(limit), clock=f"{upper:%H:%M}"))
+            known = local_calendar_rows(store, source, PURPOSE, date.min, limit, upper)
+    closed, pending = _closed_days(
+        store, source, upper, limit, quote_codes, closed_only=not manual_day, known=known,
+    )
     if pending:
         gaps.append(
             dict(subject=", ".join(subjects), field="calendar", period=pending[-1],
@@ -599,7 +690,6 @@ def _candidate(store, source, definition, query, dependencies, limit, upper, *, 
         return dict(source=source, day=None, fact_day=None, basis=tuple(basis), gaps=tuple(gaps),
                     members=frozenset(), stamp=_publication_stamp(store, source), value=None)
     window_start = date.fromisoformat(min(days[0], *(sessions[0] for sessions in closed.values() if sessions)))
-    rule = _rule(definition, dependencies)
     day, fact_day, members, value = None, None, frozenset(), None
     if rule in ("price", "pair"):
         required = tuple(
@@ -696,12 +786,12 @@ def _candidate(store, source, definition, query, dependencies, limit, upper, *, 
                         if field not in values.get((actual, quote_day), {}):
                             gaps.append(
                                 dict(subject=code, field=field, period=best, source=_source_id(source),
-                                     reason=f"{best} 缺{_label(field)}")
+                                     reason=f"{best} 缺{input_field_label(field)}")
                             )
                         elif not _field_provable(proofs_at, (actual, quote_day), field, day_cutoff(best)):
                             gaps.append(
                                 dict(subject=code, field=field, period=best, source=_source_id(source),
-                                     reason=f"{best} {_label(field)}缺可核对凭据")
+                                     reason=f"{best} {input_field_label(field)}缺可核对凭据")
                             )
                 value = tuple(values.get(quote_coordinate(code, best), {}).get(field)
                               for code in subjects for field in sorted(granted))
@@ -727,6 +817,20 @@ def _candidate(store, source, definition, query, dependencies, limit, upper, *, 
         rows, values, proofs_at, restricted, denied, unregistered = _cap_rows(
             store, source, subjects, window_start, limit
         )
+        supplements = _supplementary(store, source, definition, dependencies)
+        by_date = defaultdict(list)
+        for row in supplements.get("market_cap", ()):
+            if row.get("code") in subjects and str(window_start) <= str(row.get("date")) <= str(limit):
+                by_date[row["date"]].append(row)
+        for target, cap_rows in by_date.items():
+            for row in select_versions(cap_rows, day_cutoff(target), table="market_cap"):
+                key = row["code"], target
+                rows.setdefault(key, set()).add((row["source_root"], row["snapshot_id"]))
+                proofs = proofs_at.setdefault(key, {})
+                stamp = _public_instant(row["available_at"])
+                proofs["market_cap_cny"] = (*proofs.get("market_cap_cny", ()), stamp)
+                if row.get("market_cap_cny") is not None:
+                    values.setdefault(key, {})["market_cap_cny"] = row["market_cap_cny"]
         gaps.extend(denied)
         for snapshot_id in restricted:
             gaps.append(
@@ -772,7 +876,7 @@ def _candidate(store, source, definition, query, dependencies, limit, upper, *, 
                      source=_source_id(source), reason="获准范围内没有可证的市值行，分母缺项")
             )
         report_cutoff = day_cutoff(target_day)
-        report = _report_basis(store, source, subjects, report_cutoff)
+        report = _report_basis(store, source, subjects, report_cutoff, supplements.get("financial_reports", ()))
         field = (
             "net_profit_ex"
             if "net_profit_ex" in dependencies.get("financial_reports", ())
@@ -790,7 +894,7 @@ def _candidate(store, source, definition, query, dependencies, limit, upper, *, 
         basis.append(dict(kind="record_day", subject=", ".join(subjects), day=days[-1], table="calendar"))
 
     if manual_day:
-        day = limit
+        day = requested_day
         if rule in ("price", "pair"):
             target = limit.isoformat()
             if not any(quote_coordinate(code, target) in rows for code in subjects):

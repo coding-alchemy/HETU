@@ -405,6 +405,34 @@ def test_registered_operations_and_field_metadata_are_scoped(tmp_path):
     assert len(proof["sources"]) == 1
 
 
+def test_factor_read_uses_daily_read_grant_without_a_purpose_list(tmp_path):
+    from hetu_data.daily_read import pin_daily, read_daily_facts
+
+    store = DataStore(tmp_path)
+    initialize_daily(store)
+    day = date(2024, 1, 31)
+    candidate = quote(10, "one", f"{day}T14:59:00+08:00", amount_cny=500)
+    candidate["authority"] = {"allowed_fields": ["code", "date", "close_raw"],
+                              "allowed_operations": ["read", "download"]}
+
+    def read(purpose, operation="read"):
+        return read_daily_facts(
+            store, pin_daily(store), "daily_bars", codes=("SYNTH.SH",), start=day, end=day,
+            columns=("close_raw", "amount_cny"), purpose=purpose, operation=operation,
+        )["rows"]
+
+    publish_batch(store, operation_id="archive-observation", records=[candidate], originals=(), coverage=())
+    research = read("factor_calculation")
+    assert research.close_raw.tolist() == [10]
+    assert research.amount_cny.isna().all()
+    assert read("factor_calculation", "download").empty
+    assert read("backtest_low_volatility").empty
+
+    store.config["products"]["cn_a_daily"]["permission"]["allowed_uses"] = ["daily_archive"]
+    assert read("factor_calculation").empty
+    assert read("daily_archive").close_raw.tolist() == [10]
+
+
 def test_fixed_reader_rechecks_a_replaced_product_permission_file(tmp_path):
     import json
 

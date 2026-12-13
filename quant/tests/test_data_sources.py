@@ -729,6 +729,7 @@ def test_daily_market_slice_validates_and_bounds_source_rows(tmp_path, case):
         assert rows[["code", "close_raw", "volume_shares", "amount_cny"]].to_dict("records") == [
             {"code": "SYNTH.SH", "close_raw": 10.0, "volume_shares": 1200.0, "amount_cny": 23000.0}
         ]
+        _check_warm_day_slice(ds, ref, product, req.start)
     else:
         with pytest.raises(provider_module().IncompleteResponse, match={
             "wrong_day": "outside requested day", "duplicate": "duplicate security",
@@ -737,6 +738,40 @@ def test_daily_market_slice_validates_and_bounds_source_rows(tmp_path, case):
             ds.prepare(req)
         assert not list((ds.root / "snapshots").glob("prep-*/manifest.json"))
     assert client.calls == [("daily", {"trade_date": "20260105"})]
+
+
+def _check_warm_day_slice(ds, ref, product, day):
+    import os
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from hetu_data import store as storage
+    from hetu_data.library import library_read_scope
+
+    def paths(when):
+        with library_read_scope(index_dir=ds.root / "member-index"):
+            return ds._range_files(ref, "daily_bars", codes=("SYNTH.SH",), start=when, end=when, product_id=product)
+
+    other = date(2026, 1, 6)
+    with patch.object(storage, "_sha256", wraps=storage._sha256) as digest:
+        path, = paths(day)
+        assert paths(day) == [path] and paths(other) == []
+        assert [call.args[0] for call in digest.call_args_list if call.args[0].suffix == ".parquet"] == [Path(path)]
+    grants = ds.root / "data-entitlements.json"
+    approved = grants.read_bytes()
+    grants.write_bytes(approved.replace(b'"read"', b'"none"'))
+    with pytest.raises(AccessDenied):
+        paths(day)
+    grants.write_bytes(approved)
+    original = Path(path)
+    raw, stamp = original.read_bytes(), original.stat()
+    original.write_bytes(b"!" + raw[1:])
+    os.utime(original, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    for when in (day, other):
+        with pytest.raises(storage.SnapshotTamperedError):
+            paths(when)
+    original.write_bytes(raw)
+    assert paths(day) == [path]
 
 
 def test_sz_calendar_validates_exchange_and_keeps_legacy_default(tmp_path):

@@ -12,7 +12,7 @@ from hetu_quant.factors.sources import teaching_document
 
 def local_volume_source(path, *, missing=None, late=False, deny=False, code=None, amount_unit="CNY", bars_from=None,
                         calendar_omit=(), close_by_date=None, amount_by_date=None, amount_evidence=(),
-                        source_metadata=None, request=None):
+                        source_metadata=None, request=None, daily_product="factor_daily"):
     raw = teaching_document(TeachingSource("up_amount_share_60d"))["tables"]
     if code:
         for table in ("daily_bars", "action_coverage"):
@@ -81,7 +81,7 @@ def local_volume_source(path, *, missing=None, late=False, deny=False, code=None
             proofs.append(item)
             originals.append(
                 dict(
-                    product_id="factor_daily",
+                    product_id=daily_product,
                     record_key=key,
                     revision_id="original",
                     published_at=published,
@@ -114,7 +114,7 @@ def local_volume_source(path, *, missing=None, late=False, deny=False, code=None
         "knowledge_evidence": pd.DataFrame(proofs).to_csv(index=False),
     }
     products = {
-        "daily_bars": ("factor_daily", "daily"),
+        "daily_bars": (daily_product, "daily"),
         "calendar": ("factor_calendar", "calendar"),
         "knowledge_evidence": ("factor_proofs", "catalog"),
     }

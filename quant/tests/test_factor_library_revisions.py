@@ -10,12 +10,13 @@ from hetu_data import DataStore
 from hetu_data.library import load_library, publish_library
 
 from backtest_cases import build_case_store
+from factor_cases import local_volume_source
 from hetu_quant.factors import FactorRequest, close_cutoff, compute_factor
 from hetu_quant.factors.catalog import get_factor
 from hetu_quant.factors.sources import known_records, read_facts
 from hetu_quant.factors.workbench import build_trial
-from hetu_quant.factors.workbench_inputs import preview_inputs
-from test_factor_workbench import choose_factor, open_factors, run_trial
+from hetu_quant.factors.workbench_inputs import preview_inputs, visible_evidence
+from test_factor_workbench import choose_factor, compute_button, open_factors, run_trial
 from test_factor_workbench_review import _browse, _query
 
 DAY = date(2024, 4, 1)
@@ -28,12 +29,13 @@ PRODUCTS = {
 }
 
 
-def _import_amount(path, amount, evidence_name, *, published=CLOSE, daily_allowed=None, calendar_open=True,
+def _import_amount(path, amount, evidence_name, *, published=CLOSE, daily_allowed=None, daily_published=None,
+                   calendar_open=True,
                    calendar_published="2023-10-01T09:00:00+08:00", calendar_allowed=None,
-                   code=CODE, calendar_product="factor_calendar", native_amount=None):
+                   code=CODE, calendar_product="factor_calendar", native_amount=None, day=DAY):
     # Synthetic daily observations and independently issued attestations.
     record = dict(
-        product_id="factor_daily", record_key=f"{code}|{DAY}|amount_cny", revision_id="original",
+        product_id="factor_daily", record_key=f"{code}|{day}|amount_cny", revision_id="original",
         published_at=published.isoformat(), value=amount, unit="CNY",
     )
     original = json.dumps(record).encode()
@@ -46,9 +48,9 @@ def _import_amount(path, amount, evidence_name, *, published=CLOSE, daily_allowe
         csvs=dict(
             daily_bars=(
                 "date,code,open_raw,high_raw,low_raw,close_raw,volume_shares,amount_cny\n"
-                f"{DAY},{code},100,100,100,100,100,{amount if native_amount is None else native_amount}\n"
+                f"{day},{code},100,100,100,100,100,{amount if native_amount is None else native_amount}\n"
             ),
-            calendar=f"date,is_trading_day\n{DAY},{calendar_open}\n",
+            calendar=f"date,is_trading_day\n{day},{calendar_open}\n",
             knowledge_evidence=pd.DataFrame([registration]).to_csv(index=False),
         ),
         table_products=dict(PRODUCTS, calendar=(calendar_product, "calendar")),
@@ -58,6 +60,8 @@ def _import_amount(path, amount, evidence_name, *, published=CLOSE, daily_allowe
     )
     if daily_allowed is not None:
         case["source_metadata"]["daily_bars"] = {"allowed_fields": daily_allowed}
+    if daily_published is not None:
+        case["source_metadata"].setdefault("daily_bars", {})["published_at"] = daily_published.isoformat()
     if calendar_allowed is not None:
         case["source_metadata"]["calendar"]["allowed_fields"] = calendar_allowed
     store, source = build_case_store(path, case)
@@ -65,11 +69,11 @@ def _import_amount(path, amount, evidence_name, *, published=CLOSE, daily_allowe
     return store, source
 
 
-def _published_revision(store, previous, current, *independent):
+def _published_revision(store, previous, current, *independent, start=DAY):
     rule = dict(
         root=str(store.root), product_id="factor_daily", table="daily_bars",
         superseded_snapshot_id=previous.snapshot_id, selected_snapshot_id=current.snapshot_id,
-        codes=[CODE], start=str(DAY), end=str(DAY), evidence_ref="evidence/revision.json",
+        codes=[CODE], start=str(start), end=str(DAY), evidence_ref="evidence/revision.json",
     )
     (store.root / rule["evidence_ref"]).write_text(json.dumps(rule))
     assets = [dict(root=str(store.root), snapshot_id=ref.snapshot_id, tables=list(PRODUCTS))
@@ -82,6 +86,292 @@ def _published_revision(store, previous, current, *independent):
 
 def _compute(store, source, cutoff=CLOSE):
     return compute_factor(store, source, FactorRequest("traded_amount", (CODE,), DAY, cutoff, {}))
+
+
+@pytest.mark.parametrize("readable_coordinates", [True, False])
+def test_archive_revision_shadows_old_amount_without_reading_restricted_new_amount(
+    tmp_path, monkeypatch, readable_coordinates,
+):
+    from hetu_data import library as data_library
+
+    from hetu_quant.factors.archive_inputs import _read_archive_inputs
+
+    later = CLOSE.replace(hour=18)
+    store, previous = _import_amount(tmp_path, 700, "archive-original.json", daily_published=CLOSE)
+    _, current = _import_amount(
+        tmp_path, 830, "archive-revision.json", daily_published=later,
+        daily_allowed=["code", "date", "close_raw"] if readable_coordinates else ["close_raw"],
+    )
+    library = _published_revision(store, previous, current)
+    columns_read = []
+    read = DataStore.read_range
+
+    def recorded(owner, ref, name, **kwargs):
+        if ref == current and name == "daily_bars":
+            columns_read.append(tuple(kwargs["columns"]))
+        return read(owner, ref, name, **kwargs)
+
+    monkeypatch.setattr(DataStore, "read_range", recorded)
+    monkeypatch.setattr(data_library, "_RANGE_INDEX_MIN", 1)
+    for cutoff, expected in ((CLOSE, [700]), (later, [])):
+        request = FactorRequest("up_amount_share", (CODE,), DAY, cutoff, {"window": 1}, archive_replay=True)
+        with data_library.library_read_scope(index_dir=tmp_path / "member-index"):
+            rows, _, _ = _read_archive_inputs(store, library, DAY, request)
+        assert rows["daily_bars"].amount_cny.tolist() == expected
+    assert columns_read == ([("code", "date")] if readable_coordinates else [])
+
+
+def test_archive_window_keeps_restricted_replacement_for_entire_registered_period(tmp_path):
+    from hetu_quant.factors.archive_inputs import _read_archive_inputs
+
+    start = date(2024, 3, 28)
+    later = CLOSE.replace(hour=18)
+    store, previous = _import_amount(tmp_path, 700, "prior.json", daily_published=CLOSE)
+    _, current = _import_amount(
+        tmp_path, 830, "replacement.json", daily_published=later, daily_allowed=["close_raw"], day=start,
+    )
+    # The new daily shard is outside the one-day read, but its registered rule covers both dates.
+    path = store.root / "snapshots" / current.snapshot_id / "manifest.json"
+    member = json.loads(path.read_text())
+    for entry in member["table_files"]:
+        if entry["table"] == "daily_bars":
+            entry["partition"] = f"range={start}_{start}"
+    path.write_text(json.dumps(member))
+    library = _published_revision(store, previous, current, start=start)
+    for cutoff, expected in ((CLOSE, [700]), (later, [])):
+        request = FactorRequest("traded_amount", (CODE,), DAY, cutoff, {"mode": "daily"}, archive_replay=True)
+        tables, _, _ = _read_archive_inputs(store, library, start, request)
+        assert tables["daily_bars"].amount_cny.tolist() == expected
+
+
+@pytest.mark.parametrize("calendar_gap", [False, True])
+def test_archive_amount_share_bounds_reads_by_effective_sessions(tmp_path, monkeypatch, calendar_gap):
+    # A common calendar supplies the earlier dates, then the exchange supplies its own.
+    days = ("2024-03-27", "2024-03-28", "2024-03-29", str(DAY))
+    quotes = zip(days, (9, 10, 12, 11), (50, 5, 30, 70), strict=True)
+    csvs = {
+        "calendar": "date,is_trading_day\n2024-03-27,True\n" + ("" if calendar_gap else "2024-03-28,True\n"),
+        "daily_bars": "code,date,close_raw,amount_cny\n" + "".join(
+            f"{CODE},{day},{price},{amount}\n" for day, price, amount in quotes
+        ),
+        "adjustment_factors": "code,date,adj_factor\n" + "".join(f"{CODE},{day},1\n" for day in days),
+    }
+    store, snapshot = build_case_store(tmp_path / "quotes", dict(
+        csvs=csvs, table_products=dict(PRODUCTS, adjustment_factors=("factor_adjustment", "daily")),
+        root_config=True, obtained_at=CLOSE.isoformat(),
+    ))
+    other, exchange = build_case_store(tmp_path / "sessions", dict(
+        csvs={"calendar": f"date,is_trading_day,market\n2024-03-29,True,SH\n{DAY},True,SH\n"},
+        table_products={"calendar": ("sh_calendar", "calendar")}, root_config=True, obtained_at=CLOSE.isoformat(),
+    ))
+    library = publish_library(store, asset_snapshots=[
+        dict(root=str(store.root), snapshot_id=snapshot.snapshot_id, tables=list(csvs)),
+        dict(root=str(other.root), snapshot_id=exchange.snapshot_id, tables=["calendar"]),
+    ])
+    windows = {}
+    read = DataStore.read_range
+
+    def recorded(owner, ref, name, **kwargs):
+        windows[name] = kwargs["start"], kwargs["end"]
+        return read(owner, ref, name, **kwargs)
+
+    monkeypatch.setattr(DataStore, "read_range", recorded)
+    request = FactorRequest("up_amount_share", (CODE,), DAY, CLOSE, {"window": 2}, archive_replay=True)
+    result = compute_factor(store, library, request)
+    start = date(2024, 3, 27 if calendar_gap else 28)
+    assert windows["daily_bars"] == windows["adjustment_factors"] == (start, DAY)
+    if calendar_gap:
+        assert not result.rows
+        assert [(gap["field"], gap["period"]) for gap in result.gaps] == [("calendar", "2024-03-28")]
+    else:
+        assert not result.gaps
+        row, = result.rows
+        assert [item["date"] for item in row["inputs"]] == list(days[1:])
+        assert row["value"] == pytest.approx(30 / (30 + 70))
+
+
+def test_archive_amount_share_checks_adjustments_only_for_unproved_links(tmp_path, monkeypatch):
+    from hetu_quant.factors.archive_inputs import archive_latest_day
+
+    days = ("2024-03-28", "2024-03-29", str(DAY))
+    product = "ts_a_daily_day"
+    # The second day has no preceding-close witness. The last day has one,
+    # and a different adjustment so that revoking that witness is observable.
+    csvs = {
+        "calendar": "date,is_trading_day\n" + "".join(f"{day},True\n" for day in days),
+        "daily_bars": (
+            "code,date,close_raw,amount_cny,provider_pre_close\n"
+            f"{CODE},{days[0]},10,20,\n{CODE},{days[1]},12,30,\n{CODE},{days[2]},11,70,12\n"
+        ),
+        "adjustment_factors": (
+            f"code,date,adj_factor\n{CODE},{days[0]},1\n{CODE},{days[1]},1\n{CODE},{days[2]},2\n"
+        ),
+    }
+    products = dict(PRODUCTS, daily_bars=(product, "daily"), adjustment_factors=("factor_adjustment", "daily"))
+    store, snapshot = build_case_store(tmp_path, dict(
+        csvs=csvs, table_products=products, root_config=True, obtained_at=CLOSE.isoformat(),
+    ))
+    config = store.root / "data-products.json"
+    settings = json.loads(config.read_text())
+    settings["products"][product]["source_api"] = "daily"
+    config.write_text(json.dumps(settings))
+    store = DataStore(store.root)
+    library = publish_library(store, asset_snapshots=[
+        dict(root=str(store.root), snapshot_id=snapshot.snapshot_id, tables=list(csvs)),
+    ])
+    reads = []
+    read = DataStore.read_range
+
+    def observe(owner, ref, name, **kwargs):
+        reads.append((name, str(kwargs["start"]), str(kwargs["end"])))
+        return read(owner, ref, name, **kwargs)
+
+    monkeypatch.setattr(DataStore, "read_range", observe)
+    request = FactorRequest("up_amount_share", (CODE,), DAY, CLOSE, {"window": 2}, archive_replay=True)
+    assert archive_latest_day(store, library, request) == DAY
+    assert [item for item in reads if item[0] == "daily_bars"] == [("daily_bars", str(DAY), str(DAY))]
+    result = compute_factor(store, library, request)
+    assert not result.gaps, result.gaps
+    row, = result.rows
+    assert row["value"] == pytest.approx(30 / (30 + 70))
+    assert row["inputs"][-1]["previous_close_confirmed"]
+    assert [item for item in reads if item[0] == "adjustment_factors"] == [
+        ("adjustment_factors", days[0], days[1])
+    ]
+    settings["products"][product]["permission"]["allowed_fields"] = ["code", "date", "close_raw", "amount_cny"]
+    config.write_text(json.dumps(settings))
+    reads.clear()
+    restricted = compute_factor(DataStore(store.root), library, request)
+    assert not restricted.rows
+    assert [(gap["field"], gap["period"]) for gap in restricted.gaps] == [("close", str(DAY))]
+    assert ("adjustment_factors", days[0], days[2]) in reads
+
+
+@pytest.mark.parametrize(
+    ("factor_id", "quotes", "field", "expected"),
+    [
+        ("sma", [("2024-03-28", 100), ("2024-03-29", 110), (str(DAY), 120)], "close_raw", 110),
+        ("price_momentum", [("2024-03-28", 100), ("2024-03-29", 110)], "close_raw", 0.1),
+        ("traded_amount", [(str(DAY), 950)], "amount_cny", 950),
+    ],
+)
+def test_archive_replay_uses_only_required_fields_and_sessions(tmp_path, factor_id, quotes, field, expected):
+    # Synthetic quotes deliberately omit every nonrequired value. The calendar still has the skipped session.
+    csvs = {
+        "daily_bars": f"code,date,{field}\n" + "".join(f"{CODE},{day},{value}\n" for day, value in quotes),
+        "calendar": f"date,is_trading_day\n2024-03-28,True\n2024-03-29,True\n{DAY},True\n",
+    }
+    products = {table: PRODUCTS[table] for table in csvs}
+    if field == "close_raw":
+        csvs["adjustment_factors"] = "code,date,adj_factor\n" + "".join(f"{CODE},{day},1\n" for day, _ in quotes)
+        products["adjustment_factors"] = ("factor_adjustment", "daily")
+    obtained = CLOSE.replace(hour=18)
+    store, snapshot = build_case_store(tmp_path, dict(
+        csvs=csvs, table_products=products, root_config=True, obtained_at=obtained.isoformat(),
+        permissions={"daily_bars": {"allowed_fields": ["code", "date", field]}},
+        source_metadata={"calendar": {"published_at": "2024-03-01T09:00:00+08:00"}},
+    ))
+    library = publish_library(store, asset_snapshots=[
+        dict(root=str(store.root), snapshot_id=snapshot.snapshot_id, tables=list(csvs)),
+    ])
+
+    def request(cutoff):
+        return FactorRequest(factor_id, (CODE,), DAY, cutoff, {}, archive_replay=True)
+
+    early = compute_factor(store, library, request(CLOSE))
+    assert not early.rows and early.gaps
+    trial = build_trial(library, request(obtained))
+    actual = compute_factor(store, library, trial.request)
+    assert not actual.gaps, actual.gaps
+    row, = actual.rows
+    assert row["value"] == pytest.approx(expected)
+    assert [item["date"] for item in row["inputs"]] == [day for day, _ in quotes]
+    visible = visible_evidence(store, trial, actual)
+    assert [entry["value"] for entry in visible["rows"]] == pytest.approx([expected])
+    if factor_id == "price_momentum":
+        assert (row["components"]["anchor"], row["components"]["end"]) == ("2024-03-28", "2024-03-29")
+
+
+@pytest.mark.parametrize("case", ["foreign", "restricted_origin", "other_product", "other_path", "conflict"])
+def test_archive_replay_respects_native_amount_currency(tmp_path, case):
+    origin = "raw/factor_daily/daily_bars.csv"
+    foreign = dict(unit="USD", source_ref=origin)
+    attestations = (foreign,)
+    metadata = {"calendar": {"published_at": "2024-03-01T09:00:00+08:00"}}
+    if case == "restricted_origin":
+        metadata["daily_bars"] = {"allowed_fields": ["code", "date", "amount_cny"]}
+    elif case == "other_product":
+        attestations = (
+            dict(foreign, product_id="other_daily"),
+            dict(unit="CNY", source_ref=origin, product_id="factor_daily"),
+        )
+    elif case == "other_path":
+        attestations = (dict(foreign, source_ref="raw/factor_daily/other.csv"), dict(unit="CNY", source_ref=origin))
+    elif case == "conflict":
+        attestations = (foreign, dict(unit="CNY", source_ref=origin))
+    store, snapshot = local_volume_source(
+        tmp_path, code=CODE, bars_from=str(DAY), amount_evidence=attestations, source_metadata=metadata,
+    )
+    library = publish_library(store, asset_snapshots=[
+        dict(root=str(store.root), snapshot_id=snapshot.snapshot_id, tables=list(PRODUCTS)),
+    ])
+    cutoff = datetime.fromisoformat("2024-04-03T18:00:00+08:00")
+    request = FactorRequest("traded_amount", (CODE,), DAY, cutoff, {}, archive_replay=True)
+    trial = build_trial(library, request)
+    result = compute_factor(store, library, trial.request)
+    visible = visible_evidence(store, trial, result)
+    if case == "conflict":
+        assert not result.rows
+        gap, = visible["gaps"]
+        assert gap["field"] == "amount_cny"
+        assert {item["unit"] for item in gap["evidence"]} == {"CNY", "USD"}
+        return
+    if case in ("other_product", "other_path"):
+        assert not result.gaps
+        row, = visible["rows"]
+        assert row["value"] == 15_000_000
+        item, = row["inputs"]
+        expected_unit = "CNY"
+    else:
+        assert not result.rows
+        gap, = visible["gaps"]
+        assert (gap["subject"], gap["field"], gap["period"]) == (CODE, "currency", str(DAY))
+        item, = gap["evidence"]
+        expected_unit = "USD"
+    proof = item["field_evidence"]["amount_cny"]
+    assert (proof["unit"], proof["product_id"], proof["snapshot_id"], proof["evidence_ref"]) == (
+        expected_unit, "factor_daily", snapshot.snapshot_id, "factor-original.json",
+    )
+    assert (origin in repr(item)) == (case != "restricted_origin")
+    if case == "foreign":
+        config_path = store.root / "data-products.json"
+        config = json.loads(config_path.read_text())
+        config["products"]["factor_proofs"]["permission"]["allowed_fields"] = ["close_raw"]
+        config_path.write_text(json.dumps(config))
+        restricted = visible_evidence(DataStore(store.root), trial, result)
+        gap, = restricted["gaps"]
+        assert gap["reason"] == "当前许可不足，证据已遮蔽"
+        assert "USD" not in repr(gap)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_archive_replay_equal_amounts_with_different_units_remain_conflicted(tmp_path, reverse):
+    store, domestic = local_volume_source(tmp_path / "cny", code=CODE, bars_from=str(DAY))
+    other, foreign = local_volume_source(tmp_path / "usd", code=CODE, bars_from=str(DAY), amount_unit="USD")
+    assets = [
+        dict(root=str(owner.root), snapshot_id=member.snapshot_id, tables=list(PRODUCTS))
+        for owner, member in ((store, domestic), (other, foreign))
+    ]
+    library = publish_library(store, asset_snapshots=list(reversed(assets)) if reverse else assets)
+    cutoff = datetime.fromisoformat("2024-04-03T18:00:00+08:00")
+    trial = build_trial(library, FactorRequest("traded_amount", (CODE,), DAY, cutoff, {}, archive_replay=True))
+    result = compute_factor(store, library, trial.request)
+    assert not result.rows
+    gap, = visible_evidence(store, trial, result)["gaps"]
+    assert gap["field"] == "amount_cny"
+    assert {(item["unit"], item["source_root"], item["snapshot_id"]) for item in gap["evidence"]} == {
+        ("CNY", str(store.root), domestic.snapshot_id), ("USD", str(other.root), foreign.snapshot_id),
+    }
 
 
 def _reading(result, source, value, proof_name):
@@ -488,12 +778,18 @@ def test_calendar_revision_matches_original_after_nested_snapshot_inheritance(tm
         ]
         assert original.count("inherited/") == generation
         page = _traded_amount_trial(monkeypatch, tmp_path, store, published, coverage="实有 1，应有 1")
-        early_preview = [item.value for item in page.markdown if " · calendar · " in item.value]
+        early_preview = [
+            item.value for item in page.markdown if " · calendar · " in item.value or "已证休市" in item.value
+        ]
         early = _compute(store, published)
         assert not early.rows and {gap["field"] for gap in early.gaps} == {"calendar"}
-        assert any("已证休市" in item for item in early_preview)
+        assert any("2024-04-01 已证休市，预计按 2024-03-29 的 15:00" in item for item in early_preview)
+        assert any(" · calendar · 2024-03-29 · " in item for item in early_preview)
         page.time_input(key="factor_cutoff_traded_amount").set_value(time(18)).run()
-        late_preview = [item.value for item in page.markdown if " · calendar · " in item.value]
+        late_preview = [
+            item.value for item in page.markdown if " · calendar · " in item.value or "已证休市" in item.value
+        ]
+        assert any(" · calendar · 2024-04-01 · " in item for item in late_preview)
         run_trial(page)
         assert not page.exception
         attempt, = page.session_state["factor_attempts"].values()
@@ -527,7 +823,7 @@ def test_bring_in_code_survives_example_roundtrip(tmp_path, monkeypatch):
     _query(page)
     page.button(key="factor_browser_to_trial").click().run()
     assert page.session_state["factor_incoming_codes_traded_amount"] == (CODE,)
-    assert not page.button(key="factor_compute").disabled
+    assert not compute_button(page).disabled
 
     assert "教学样例" not in page.selectbox(key="factor_source_traded_amount").options
     page.button(key="factor_load_teaching").click().run()
@@ -537,5 +833,5 @@ def test_bring_in_code_survives_example_roundtrip(tmp_path, monkeypatch):
     assert page.session_state["factor_incoming_codes_traded_amount"] == (CODE,)
     assert page.text_input(key="factor_subjects_traded_amount").value == CODE
     assert page.selectbox(key="factor_source_traded_amount").value == library.library_id
-    assert not page.button(key="factor_compute").disabled
+    assert not compute_button(page).disabled
     assert not page.session_state["factor_attempts"]

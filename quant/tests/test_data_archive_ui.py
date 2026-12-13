@@ -29,7 +29,7 @@ def test_archive_ui_notebook_sql_share_snapshot(tmp_path, monkeypatch):
     exported = {}
 
     def capture(label, data, *args, **kwargs):
-        exported[kwargs["key"]] = data
+        exported[kwargs["key"]] = data() if callable(data) else data
         return False
 
     # 仅捕获Streamlit传输边界，数据查询、正式页面和序列化保持生产实现。
@@ -335,7 +335,7 @@ def test_task_receipt_locates_actual_store(tmp_path, monkeypatch, same_root):
         app.sidebar.radio(key="page_nav").set_value("研究提交").run()
         app.radio(key="research_kind").set_value("数据请求").run()
         app.multiselect(key="data_products").set_value(["cn_a_daily"])
-        app.text_input(key="data_as_of").set_value("2026-10-25T09:00:00+08:00")
+        app.text_input(key="data_as_of").set_value("2026-10-25T09:00:00+08:00").run()
         app.button(key="submit_data_job").click().run()
         assert not app.exception
         success_text = next(item.value for item in app.success if "已提交任务" in item.value)
@@ -376,6 +376,38 @@ def test_task_receipt_locates_actual_store(tmp_path, monkeypatch, same_root):
     assert [(job.job_id, job.state) for job in data_service.list()] == data_now
     assert len(adapter.client.calls) == count
 
+def test_data_request_click_cannot_submit_a_new_definition(tmp_path, monkeypatch):
+    from hetu_quant.experiments import ExperimentStore
+    from hetu_quant.jobs import JobService
+
+    store, _ = build_case_store(tmp_path, make_backtest_case("coverage"))
+    (store.root / "data-products.json").write_text(json.dumps(store.config))
+    monkeypatch.setenv("HETU_QUANT_ROOT", str(store.root))
+    monkeypatch.setenv("HETU_DATA_ROOT", str(store.root))
+    page = AppTest.from_file(str(Path(app_module.__file__))).run()
+    page.sidebar.radio(key="page_nav").set_value("研究提交").run()
+    page.radio(key="research_kind").set_value("数据请求").run()
+    page.text_input(key="data_as_of").set_value("2024-07-01T09:00:00+08:00")
+    page.text_input(key="data_codes").set_value("A.SH").run()
+    assert json.loads(page.json[0].value)["codes"] == ["A.SH"]
+
+    page.text_input(key="data_codes").set_value("B.SH")
+    page.button(key="submit_data_job").click().run()
+    assert not page.exception
+    assert any("本次未提交" in item.value for item in page.error)
+    experiments = ExperimentStore(store.root)
+    jobs = JobService(experiments)
+    assert not jobs.list() and not experiments.list_definitions("data")
+
+    page.run()
+    assert not jobs.list()
+    assert json.loads(page.json[0].value)["codes"] == ["B.SH"]
+    page.button(key="submit_data_job").click().run()
+    job, = jobs.list()
+    assert job.state == "queued"
+    assert experiments.read_definition(job.definition_id).codes == ("B.SH",)
+
+
 def test_failed_submit_keeps_old_receipt_labelled(tmp_path, monkeypatch):
     """新提交失败后旧回执必须一直标为“上次已提交/本次未提交”，重绘不得变回绿色成功。
 
@@ -392,7 +424,7 @@ def test_failed_submit_keeps_old_receipt_labelled(tmp_path, monkeypatch):
     app = AppTest.from_file(str(Path(app_module.__file__))).run()
     app.sidebar.radio(key="page_nav").set_value("研究提交").run()
     app.radio(key="research_kind").set_value("数据请求").run()
-    app.text_input(key="data_as_of").set_value("2024-07-01T09:00:00+08:00")
+    app.text_input(key="data_as_of").set_value("2024-07-01T09:00:00+08:00").run()
     app.button(key="submit_data_job").click().run()
     assert not app.exception
     service = JobService(ExperimentStore(store.root))

@@ -1,8 +1,18 @@
 """Trading activity calculations."""
 
-from .core import MissingFact, by_subject, check_revision_cycle, number, output, positive, require, window
+from .core import (
+    MissingFact,
+    by_subject,
+    check_revision_cycle,
+    number,
+    output,
+    positive,
+    require,
+    stock_share_amount,
+    window,
+)
 from .core import share_count as _scale_shares
-from .series import daily, yuan_amount
+from .series import comparable_prices, daily, yuan_amount
 from .sources import known_records
 
 
@@ -13,21 +23,28 @@ def up_amount_share(facts, request):
         records = daily(facts, request, code, count + 1, continuous=True)
         observations = []
         field = "close"
-        for previous, current in zip(records[:-1], records[1:], strict=True):
-            close = positive(number(current, field), field)
-            prior = positive(number(previous, field), field)
+        closes, scale_unit = comparable_prices(records, field)
+        for (_, current), prior, close in zip(
+            zip(records[:-1], records[1:], strict=True), closes[:-1], closes[1:], strict=True
+        ):
             amount = yuan_amount(current)
             require(amount >= 0, "amount_cny", "成交额不得为负", period=current["date"])
             observations.append(
-                dict(date=current["date"], previous_close=prior, close=close, up=close > prior, amount=amount)
+                dict(
+                    date=current["date"], previous_close=float(prior), close=float(close),
+                    up=bool(close > prior), amount=amount,
+                )
             )
         numerator = sum(row["amount"] for row in observations if row["up"])
         denominator = positive(sum(row["amount"] for row in observations), "amount_cny")
+        detail = dict(up_amount=numerator, total_amount=denominator, observations=observations, close_basis=field)
+        if scale_unit is not None:
+            detail["normalized_unit"] = scale_unit
         return output(
             code,
             numerator / denominator,
             "比例",
-            dict(up_amount=numerator, total_amount=denominator, observations=observations, close_basis=field),
+            detail,
             records,
         )
 
@@ -62,7 +79,7 @@ def _market_cap(facts, request, free_float):
                 require(shares.get("free_float_definition"), "free_float_definition", "缺自由流通股本定义")
             share_count = positive(_scale_shares(shares, field), field)
             row = _current(facts, request, "daily_bars", code)
-            price = positive(number(row, "close_raw"), "close_raw")
+            price = positive(stock_share_amount(row, "close_raw"), "close_raw")
         except MissingFact as error:
             if cycle is not None:
                 raise cycle from error

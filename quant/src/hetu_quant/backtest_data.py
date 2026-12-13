@@ -965,8 +965,21 @@ def _permission_sources(owner, manifest, table, product_id):
 
 def _purpose_allowed(owner, manifest, table, product_id, purpose):
     sources, permission = _permission_sources(owner, manifest, table, product_id)
-    uses = [entry["allowed_uses"] for entry in [permission, *sources] if "allowed_uses" in entry]
-    return bool(sources and uses) and all(isinstance(scope, list) and purpose in scope for scope in uses)
+    return _allows_use(owner, product_id, purpose, sources, permission)
+
+
+def _allows_use(owner, product_id, purpose, sources, permission):
+    bounds = [permission, *sources]
+    factor_read = purpose == "factor_calculation"
+    if factor_read:
+        bounds.append(owner.product(product_id).get("permission") or {})
+        operations = [entry["allowed_operations"] for entry in bounds if "allowed_operations" in entry]
+        if any(not isinstance(scope, (list, tuple)) or "read" not in scope for scope in operations):
+            return False
+    uses = [entry["allowed_uses"] for entry in bounds if "allowed_uses" in entry]
+    return bool(sources) and (factor_read or bool(uses)) and all(
+        isinstance(scope, list) and purpose in scope for scope in uses
+    )
 
 
 def _signal_table(store, source, table, *, purpose=_SIGNAL_USE, cutoff=None, end=None):

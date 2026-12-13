@@ -9,11 +9,16 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import stat
 import uuid
 from collections.abc import Mapping
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from copy import copy as shallow_copy
+from copy import deepcopy
 from dataclasses import replace
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import TypedDict
 from zoneinfo import ZoneInfo
@@ -371,6 +376,248 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+_locked_documents = ContextVar("locked_snapshot_documents", default=None)
+_browse_documents = ContextVar("browse_documents", default=None)
+_file_dependencies = ContextVar("file_dependencies", default=None)
+
+
+@contextmanager
+def track_file_dependencies():
+    parent = _file_dependencies.get()
+    dependencies = {}
+    token = _file_dependencies.set(dependencies)
+    try:
+        yield dependencies
+    finally:
+        _file_dependencies.reset(token)
+        if parent is not None:
+            parent.update(dependencies)
+
+
+def dependencies_current(dependencies):
+    for path, identity in dependencies.items():
+        try:
+            current = _dependency_identity(path)
+        except OSError:
+            return False
+        if current != identity:
+            return False
+    return True
+
+
+def _dependency_identity(path):
+    try:
+        return _stat_identity(path.stat())
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _file_identity(path):
+    active = _file_dependencies.get()
+    if active is not None and path.suffix in (".json", ".parquet"):
+        identity = _dependency_identity(path)
+        active[path] = identity
+        if identity is None:
+            raise FileNotFoundError(path)
+        return identity
+    return _stat_identity(path.stat())
+
+
+def _stat_identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _regular_identity(path):
+    """Check the final path component and take its stamp in a single lookup."""
+    try:
+        info = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        identity = None
+    else:
+        identity = _stat_identity(info) if stat.S_ISREG(info.st_mode) else None
+    if (active := _file_dependencies.get()) is not None:
+        active[path] = identity
+    return identity
+
+
+@lru_cache(maxsize=4096)
+def _partition_digest(path, identity):
+    """Only reuse bytes verified for this exact, unchanged local file."""
+    digest = _sha256(path)
+    if _file_identity(path) != identity:
+        raise SnapshotTamperedError(f"locked asset changed while reading: {path}")
+    return digest
+
+
+def _resolved_directory(path):
+    """Resolve shared parent directories once per render while their identity is unchanged."""
+    cache = _browse_documents.get()
+    if cache is None:
+        return path.resolve()
+    try:
+        key = ("directory", path, _file_identity(path))
+    except FileNotFoundError:
+        return path.resolve()
+    if key not in cache:
+        cache[key] = path.resolve()
+    return cache[key]
+
+
+def _partition_entries(document, codes, tables):
+    if "_partitions" in document:
+        return document["_partitions"](codes, tables)
+    return document.get("table_files", ())
+
+
+def _range_connection():
+    """Reuse a reader only inside one workbench read, never between worker threads."""
+    cache = _browse_documents.get()
+    if cache is None or "resources" not in cache:
+        return duckdb.connect()
+    if "reader" not in cache:
+        cache["reader"] = cache["resources"].enter_context(duckdb.connect())
+    return nullcontext(cache["reader"])
+
+
+def _configuration(path):
+    """Reuse unchanged JSON during one render. Never cache an access decision."""
+    cache = _browse_documents.get()
+    if _file_dependencies.get() is not None:
+        identity = _dependency_identity(path)
+        _file_dependencies.get()[path] = identity
+        if identity is None:
+            raise FileNotFoundError(path)
+    else:
+        identity = _file_identity(path) if cache is not None else None
+    if cache is None:
+        return json.loads(path.read_text(encoding="utf-8"))
+    key = path, identity
+    if key not in cache:
+        cache[key] = json.loads(path.read_text(encoding="utf-8"))
+    return cache[key]
+
+
+def _narrowed_permissions(config, baseline, local):
+    """Apply restrictions explicitly added to this instance since it was opened."""
+    products = config.get("products", {})
+    updates = {}
+    for product_id, original in baseline.get("products", {}).items():
+        if product_id not in products:
+            continue
+        if product_id not in local.get("products", {}):
+            updates[product_id] = None
+            continue
+        current = local["products"][product_id].get("permission") or {}
+        if current == (original.get("permission") or {}):
+            continue
+        permission = dict(products[product_id].get("permission") or {})
+        old = original.get("permission") or {}
+        for key in ("allowed_fields", "allowed_uses", "allowed_operations", "export_fields", "allowed_export_fields"):
+            if key in current and current[key] != old.get(key):
+                items = current[key] if isinstance(current[key], (list, tuple)) else ()
+                latest = permission.get(key, items)
+                permission[key] = [item for item in items if isinstance(latest, (list, tuple)) and item in latest]
+        if current.get("allow_export") is False and old.get("allow_export") is not False:
+            permission["allow_export"] = False
+        statuses = {"verified_free", "declared_free"}
+        if current.get("status") not in statuses and old.get("status") in statuses:
+            permission["status"] = current.get("status")
+        updates[product_id] = dict(products[product_id], permission=permission)
+    if not updates:
+        return config
+    merged = dict(products)
+    for product_id, product in updates.items():
+        if product is None:
+            merged.pop(product_id)
+        else:
+            merged[product_id] = product
+    return dict(config, products=merged)
+
+
+def _snapshot_document(path, expected=None):
+    """Share only verified member bytes in a single read scope, never live permissions."""
+    cache = _locked_documents.get()
+    if cache is not None:
+        key = path, _file_identity(path)
+        if key in cache:
+            digest, document = cache[key]
+            if expected is None or digest == expected:
+                cache.move_to_end(key)
+                return document
+            if digest is not None and digest != expected:
+                raise SnapshotTamperedError(f"locked snapshot manifest mismatch: {path}")
+    if expected is None:
+        document = _decode_snapshot(path.read_text(encoding="utf-8"))
+        if cache is not None:
+            cache[key] = (None, document)
+            if len(cache) > 128:
+                cache.popitem(last=False)
+        return document
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != expected:
+        raise SnapshotTamperedError(f"locked snapshot manifest mismatch: {path}")
+    document = _decode_snapshot(raw)
+    if cache is not None:
+        cache[key] = (expected, document)
+        if len(cache) > 128:
+            cache.popitem(last=False)
+    return document
+
+
+@lru_cache(maxsize=8192)
+def _snapshot_label(path, file_id):
+    """Small immutable input to the archive menu. The UI still checks current access."""
+    manifest = json.loads(path.read_bytes())
+    if not isinstance(manifest, dict) or "snapshot_id" not in manifest:
+        raise ValueError("invalid snapshot manifest")
+    request = manifest.get("request") if isinstance(manifest.get("request"), dict) else {}
+    return dict(
+        daily=_manifest_has_daily_bars(manifest),
+        mode=manifest.get("mode", "free"),
+        request={key: request[key] for key in ("product_ids", "start", "end") if key in request},
+        items=[{key: item[key] for key in ("product_id", "source", "query") if key in item}
+               for item in manifest.get("items", ())],
+        failures=manifest.get("failures", ()),
+    )
+
+
+def _decode_snapshot(raw):
+    document = json.loads(raw)
+    if not isinstance(document, dict) or not isinstance(document.get("snapshot_id"), str):
+        raise ValueError("invalid snapshot manifest")
+    _manifest_has_daily_bars(document)
+    return document
+
+
+def _manifest_has_daily_bars(manifest):
+    entries = manifest.get("table_files", [])
+    if not isinstance(entries, list) or any(
+        not isinstance(entry, dict) or not isinstance(entry.get("table"), str) for entry in entries
+    ):
+        raise ValueError("invalid snapshot manifest table_files")
+    return any(entry["table"] == "daily_bars" for entry in entries)
+
+
+@lru_cache(maxsize=8192)
+def _snapshot_menu_entry(path, file_id):
+    """Validate snapshot manifest header without parsing large table_files arrays."""
+    size = file_id[2]
+    if size <= 1024:
+        manifest = json.loads(path.read_bytes())
+        if not isinstance(manifest, dict) or "snapshot_id" not in manifest:
+            raise ValueError("invalid snapshot manifest")
+        return _manifest_has_daily_bars(manifest)
+    with path.open("rb") as stream:
+        head = stream.read(512)
+        stream.seek(max(0, size - 32))
+        tail = stream.read(32)
+    stripped_head = head.lstrip()
+    stripped_tail = tail.rstrip()
+    if not stripped_head.startswith(b"{") or b'"snapshot_id"' not in head or not stripped_tail.endswith(b"}"):
+        raise ValueError("corrupt or truncated snapshot manifest")
+    return (path.parent / "tables" / "daily_bars").is_dir()
+
+
 def _new_snapshot_id(prefix: str) -> str:
     stamp = datetime.now(CN).strftime("%Y%m%dT%H%M%S")
     return f"{prefix}-{stamp}-{uuid.uuid4().hex[:8]}"
@@ -514,7 +761,8 @@ class DataStore:
                 files("hetu_data").joinpath("resources/data-products.json").read_text(encoding="utf-8")
             )
         else:
-            self.config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+            self.config = deepcopy(_configuration(Path(config_path)))
+        self._permission_baseline = deepcopy(self.config)
         self._providers = dict(providers) if providers is not None else None
         self.invocations: list[dict[str, object]] = []
         self._manifest_cache: dict[str, tuple[tuple[int, ...], dict[str, object]]] = {}
@@ -525,14 +773,17 @@ class DataStore:
     def current_daily_permissions(self):
         path = self._daily_config_path
         try:
-            config = json.loads(path.read_text(encoding="utf-8"))
+            config = _configuration(path)
         except FileNotFoundError:
             if self._daily_config_registered:
                 raise AccessDenied("registered product permissions are unavailable") from None
             return self
         self._daily_config_registered = True
+        if config == self._permission_baseline and self.config == config:
+            return self
         source = shallow_copy(self)
-        source.config = config
+        source.config = deepcopy(_narrowed_permissions(config, self._permission_baseline, self.config))
+        source._permission_baseline = config
         return source
 
     def product(self, product_id: str) -> Mapping[str, object]:
@@ -543,7 +794,10 @@ class DataStore:
 
     def _grant(self, product_id: str) -> dict | None:
         path = self.root / "data-entitlements.json"
-        grants = json.loads(path.read_text()).get("grants", []) if path.exists() else []
+        try:
+            grants = _configuration(path).get("grants", [])
+        except FileNotFoundError:
+            return None
         return next((g for g in grants if g.get("product_id") == product_id), None)
 
     def check_access(self, mode: str, product: Mapping[str, object], *, operation: str = "acquire") -> None:
@@ -641,7 +895,7 @@ class DataStore:
                 raise FileNotFoundError(f"snapshot manifest missing: {ref.snapshot_id}") from None
             metadata = receipt["originals"]
             return {**(metadata if isinstance(metadata, dict) else {}), "daily_operation": receipt}
-        return json.loads(path.read_text(encoding="utf-8"))
+        return _snapshot_document(path)
 
     def _verify_hashes(self, ref: SnapshotRef, manifest: Mapping[str, object]) -> None:
         snapshot_dir = self._snapshot_dir(ref.snapshot_id)
@@ -780,7 +1034,35 @@ class DataStore:
         frame.to_parquet(target, index=False)
         return target
 
-    def _published_manifests(self) -> list[tuple[str, dict[str, object]]]:
+    def list_snapshot_ids(self, *, daily_only: bool = False, on_unreadable=None) -> list[str]:
+        """List readable snapshot IDs using lightweight header checks, isolating corrupt entries."""
+        output = []
+        base = self.root / "snapshots"
+        if not base.is_dir():
+            return output
+        for child in sorted(base.iterdir()):
+            if child.name.startswith(".tmp-") or not child.is_dir():
+                continue
+            manifest_path = child / "manifest.json"
+            try:
+                stat = manifest_path.stat()
+            except FileNotFoundError:
+                continue
+            stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            try:
+                has_daily = _snapshot_menu_entry(manifest_path, stamp)
+            except (OSError, ValueError, KeyError, TypeError, SnapshotTamperedError) as error:
+                if on_unreadable is None:
+                    raise
+                on_unreadable(child.name, error)
+                continue
+            if not daily_only or has_daily:
+                output.append(child.name)
+        return output
+
+    def _published_manifests(
+        self, *, labels_only=False, on_unreadable=None,
+    ) -> list[tuple[str, dict[str, object]]]:
         current = {}
         for child in sorted((self.root / "snapshots").iterdir()):
             if child.name.startswith(".tmp-") or not child.is_dir():
@@ -792,12 +1074,23 @@ class DataStore:
                 continue
             # 本进程只缓存 JSON 解析。复用分区时仍按原清单校验内容哈希。
             stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-            saved = self._manifest_cache.get(child.name)
-            current[child.name] = (
-                saved if saved is not None and saved[0] == stamp
-                else (stamp, json.loads(manifest_path.read_text(encoding="utf-8")))
-            )
-        self._manifest_cache = current
+            try:
+                if labels_only:
+                    current[child.name] = stamp, _snapshot_label(manifest_path, stamp)
+                    continue
+                saved = self._manifest_cache.get(child.name)
+                if saved is not None and saved[0] == stamp:
+                    current[child.name] = saved
+                else:
+                    doc = _decode_snapshot(manifest_path.read_text(encoding="utf-8"))
+                    current[child.name] = (stamp, doc)
+            except (OSError, ValueError, KeyError, TypeError, SnapshotTamperedError) as error:
+                if on_unreadable is None:
+                    raise
+                on_unreadable(child.name, error)
+                continue
+        if not labels_only:
+            self._manifest_cache = current
         return [(name, saved[1]) for name, saved in current.items()]
 
     def _last_success(self) -> dict[str, str]:
@@ -2366,18 +2659,60 @@ class DataStore:
 
         # ---- 读取 ----
 
+    def _verify_partition(self, base, mode, entry):
+        self.check_access(mode, self.product(entry["product_id"]), operation="read")
+        source = base / entry["path"]
+        path = source.resolve()
+        if source != path and (files := _file_dependencies.get()) is not None:
+            files[source] = _dependency_identity(source)
+        identity = _regular_identity(path) if path.is_relative_to(base) else None
+        if identity is None:
+            raise SnapshotTamperedError(f"locked asset mismatch: {base.name}/{entry['path']}")
+        # Even on a warm workbench rerun, check the current permission above
+        # and compare against this member's own locked hash.
+        cache = _browse_documents.get()
+        if cache is not None and (index := cache.get(("verified", base))) is not None:
+            verified = index.check_partition(path, identity, entry["sha256"], _partition_digest)
+        else:
+            digest = _partition_digest(path, identity) if cache is not None else _sha256(path)
+            verified = digest == entry["sha256"]
+        if not verified:
+            raise SnapshotTamperedError(f"locked asset mismatch: {base.name}/{entry['path']}")
+        return path
+
+    def _range_manifest(self, ref, name):
+        # A table projection must never satisfy a request for the whole snapshot.
+        cache = _browse_documents.get()
+        if cache is not None and _resolved_directory(Path(ref.root)) == _resolved_directory(self.root):
+            base = self._snapshot_dir(ref.snapshot_id)
+            path = base / "manifest.json"
+            if ("ranges", path) not in cache and (name, path) not in cache:
+                path = base.resolve() / "manifest.json"
+            elif base.is_symlink():
+                raise SnapshotTamperedError(f"locked snapshot manifest mismatch: {path}")
+            key = ("ranges", path) if ("ranges", path) in cache else (name, path)
+            if key in cache:
+                identity, document = cache[key]
+                if path.is_symlink() or _file_identity(path) != identity:
+                    raise SnapshotTamperedError(f"locked snapshot manifest mismatch: {path}")
+                return document
+        return self.load_manifest(ref)
+
     def _range_files(self, ref, name, *, codes=None, start=None, end=None, product_id=None):
         """仅选清单登记分区并核验字节；未知布局保守保留，由DuckDB裁剪行。"""
         if name not in TABLE_SCHEMAS:
             raise ValueError(f"unknown table: {name}")
-        if Path(ref.root).resolve() != self.root.resolve():
+        if _resolved_directory(Path(ref.root)) != _resolved_directory(self.root):
             raise ValueError("snapshot belongs to another data root")
-        base = self._snapshot_dir(ref.snapshot_id).resolve()
-        if base.parent != (self.root / "snapshots").resolve():
+        parent = _resolved_directory(self.root / "snapshots")
+        base = parent / ref.snapshot_id
+        if base.is_symlink() or Path(ref.snapshot_id).name != ref.snapshot_id or ref.snapshot_id == "..":
+            base = base.resolve()
+        if base.parent != parent:
             raise ValueError("invalid snapshot id")
-        manifest = self.load_manifest(ref)
+        manifest = self._range_manifest(ref, name)
         selected = []
-        for entry in manifest.get("table_files", []):
+        for entry in _partition_entries(manifest, codes, (name,)):
             if entry["table"] != name or (product_id is not None and entry["product_id"] != product_id):
                 continue
             parts = dict(p.split("=", 1) for p in entry.get("partition", "").split("|") if "=" in p)
@@ -2387,10 +2722,21 @@ class DataStore:
                 span = parts.get("month") or parts.get("year")
                 if span and not str(start)[: len(span)] <= span <= str(end)[: len(span)]:
                     continue
-            self.check_access(manifest.get("mode", "free"), self.product(entry["product_id"]), operation="read")
-            path = (base / entry["path"]).resolve()
-            if not path.is_relative_to(base) or not path.is_file() or _sha256(path) != entry["sha256"]:
-                raise SnapshotTamperedError(f"locked asset mismatch: {ref.snapshot_id}/{entry['path']}")
+            path = self._verify_partition(base, manifest.get("mode", "free"), entry)
+            # A trade-day cross section is one registered business day. Keep
+            # verifying even out-of-window originals, but don't scan their rows.
+            if (start is not None and end is not None and entry.get("partition", "").startswith("range=")
+                    and "date" in TABLE_SCHEMAS[name]["columns"]
+                    and self.product(entry["product_id"]).get("cross_section") == "trade_day"):
+                day, _, last = parts["range"].partition("_")
+                if day == last and len(day) == 10:
+                    try:
+                        point = date.fromisoformat(day)
+                    except ValueError:
+                        pass  # Unknown partition format: let DuckDB check the actual rows.
+                    else:
+                        if not start <= point <= end:
+                            continue
             selected.append(str(path))
         return selected
 
@@ -2446,7 +2792,7 @@ class DataStore:
         from hetu_data.daily_store import daily_state
 
         if daily_state(self):
-            manifest = self.load_manifest(ref)
+            manifest = self._range_manifest(ref, name)
             if manifest.get("daily_operation"):
                 if has_code and not codes and not all_codes:
                     return pd.DataFrame(columns=columns)
@@ -2482,13 +2828,13 @@ class DataStore:
         if predicates:
             tail += " WHERE " + " AND ".join(predicates)
         tail += " ORDER BY " + ",".join(f'"{col}"' for col in order)
-        with duckdb.connect() as con:
+        with _range_connection() as con:
             available = set(con.read_parquet(paths, union_by_name=True).columns) if evidence_columns else set()
             extras = tuple(column for column in evidence_columns
                            if column not in checked and column.isidentifier() and column in available)
             projection = ",".join([*(query_column(name, col) for col in checked), *(f'"{col}"' for col in extras)])
             frame = con.execute(f"SELECT {projection}{tail}", args).df()
-        mode = self.load_manifest(ref).get("mode", "free")
+        mode = self._range_manifest(ref, name).get("mode", "free")
         for pid, own in frame.groupby("product_id", dropna=False):
             self.check_access(mode, self.product(str(pid)), operation="read")
             self._check_paid_rows(str(pid), own, name)

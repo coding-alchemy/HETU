@@ -6,18 +6,19 @@ import json
 import re
 import shutil
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from functools import cache
+from functools import cache, lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import duckdb
 import pandas as pd
 
-from hetu_data.access import AccessDenied
+from hetu_data.access import EXPORT_FIELD_KEYS, AccessDenied, declared_fields
 from hetu_data.models import DataRequest, SnapshotRef
-from hetu_data.store import TABLE_SCHEMAS, DataStore, SnapshotTamperedError, _sha256, query_column
+from hetu_data.store import TABLE_SCHEMAS, DataStore, SnapshotTamperedError, _file_identity, _sha256, query_column
 from hetu_data.utils import _truthy
 
 _BASE = date(1970, 1, 1)
@@ -152,6 +153,15 @@ def _query_boolean(value):
 
 def open_archive_view(store: DataStore, ref: SnapshotRef) -> duckdb.DuckDBPyConnection:
     """内存目录里的Parquet只读视图；不复制价格表，不是任意SQL的安全沙箱。"""
+    store = store.current_daily_permissions()
+    manifest = store.load_manifest(ref)
+    table = "daily_bars"
+    fields = set(TABLE_SCHEMAS[table]["columns"])
+    products = {entry["product_id"] for entry in manifest.get("table_files", ()) if entry["table"] == table}
+    for pid in products:
+        allowed, permitted = product_query_rights(store, manifest, table, pid)
+        if not allowed or (permitted is not None and not fields <= permitted):
+            raise AccessDenied("SQL view exceeds current field permission; use the bounded archive query")
     paths = store._range_files(ref, "daily_bars")
     con = duckdb.connect()
     try:
@@ -161,7 +171,7 @@ def open_archive_view(store: DataStore, ref: SnapshotRef) -> duckdb.DuckDBPyConn
             ).create_view("daily_bars")
         else:
             con.register("daily_bars", pd.DataFrame(columns=TABLE_SCHEMAS["daily_bars"]["columns"]))
-        mode = store.load_manifest(ref).get("mode", "free")
+        mode = manifest.get("mode", "free")
         for (pid,) in con.execute("SELECT DISTINCT product_id FROM daily_bars").fetchall():
             product = store.product(str(pid))
             store.check_access(mode, product, operation="read")
@@ -182,16 +192,190 @@ def open_archive_view(store: DataStore, ref: SnapshotRef) -> duckdb.DuckDBPyConn
         raise
 
 
-def query_archive(store, ref, *, codes, start, end, products=None, browse_limits=None):
+def product_query_rights(owner, manifest, table, product_id, *, operation="read", purpose=None):
+    """Return (allowed, permitted_fields) for legacy snapshot/library read or download.
+
+    permitted_fields is None when no field whitelist is declared, or a frozenset of permitted columns.
+    Raises AccessDenied if base product read access is denied.
+    """
+    owner = owner.current_daily_permissions()
+    product = owner.product(product_id)
+    owner.check_access(manifest.get("mode", "free"), product, operation="read")
+    policy = product.get("permission") or {}
+    grant = owner._grant(product_id) if product.get("fee_class") == "paid" else None
+    sources = [
+        item.get("source") or {}
+        for item in manifest.get("items", ())
+        if item.get("product_id") == product_id and item.get("table", table) == table
+    ]
+    declarations = [entry for entry in (policy, grant, *sources) if isinstance(entry, Mapping)]
+    for entry in declarations:
+        if purpose is not None and "allowed_uses" in entry:
+            uses = entry["allowed_uses"]
+            if not isinstance(uses, (list, tuple)) or purpose not in uses:
+                return False, None
+        if "allowed_operations" in entry:
+            ops = entry["allowed_operations"]
+            if not isinstance(ops, (list, tuple)) or "read" not in ops or operation not in ops:
+                return False, None
+    if operation == "download":
+        if any(entry.get("allow_export") is False for entry in declarations):
+            return False, None
+    keys = ("allowed_fields", *EXPORT_FIELD_KEYS) if operation == "download" else ("allowed_fields",)
+    permitted = declared_fields(declarations, keys)
+    if permitted is not None:
+        if not permitted:
+            return False, frozenset()
+        return True, frozenset(permitted)
+    return True, None
+
+
+def _mask_product_frame(frame, permitted_fields):
+    if permitted_fields is None or frame.empty:
+        return frame
+    masked = frame.copy()
+    internal = {"code", "date", "ex_date", "product_id"}
+    for column in masked.columns:
+        if column not in permitted_fields and column not in internal:
+            masked[column] = None
+    return masked
+
+
+def _project_permitted_bars(
+    bars, permitted_by_key, requested_columns, predicates, *, key_fn, include_provenance=False,
+    provenance_columns=(),
+):
+    restricted_any = any(fields is not None for fields in permitted_by_key.values())
+    if not restricted_any:
+        filtered = filter_bars(
+            bars,
+            columns=tuple(c for c in requested_columns if c not in provenance_columns),
+            predicates=predicates,
+        )
+        if include_provenance and provenance_columns:
+            return filtered.join(bars[list(provenance_columns)])
+        return filtered
+    if not bars.empty and predicates:
+        predicate_fields = {p.get("field") for p in predicates}
+        keep = []
+        for _idx, row in bars.iterrows():
+            allowed = permitted_by_key.get(key_fn(row))
+            if allowed is not None and not predicate_fields <= allowed:
+                keep.append(False)
+            else:
+                keep.append(True)
+        bars = bars.loc[keep].copy()
+    filtered = filter_bars(
+        bars,
+        columns=tuple(c for c in requested_columns if c not in provenance_columns),
+        predicates=predicates,
+    )
+    if include_provenance and provenance_columns:
+        filtered = filtered.join(bars[list(provenance_columns)])
+    if filtered.empty:
+        relevant = list(permitted_by_key.values())
+    else:
+        relevant = [permitted_by_key.get(key_fn(row)) for _, row in bars.loc[filtered.index].iterrows()]
+    if any(fields is None for fields in relevant):
+        # Mixed restricted + unrestricted rows: mask restricted rows' unpermitted cells in place.
+        result = filtered.copy()
+        for idx in result.index:
+            allowed = permitted_by_key.get(key_fn(bars.loc[idx]))
+            if allowed is not None:
+                for column in result.columns:
+                    if column not in allowed:
+                        result.at[idx, column] = None
+        return result
+    disclosable = set().union(*relevant) if relevant else set()
+    # Mask each row to its own product's permitted fields first, then keep only disclosable requested columns.
+    result = filtered.copy()
+    for idx in result.index:
+        allowed = permitted_by_key.get(key_fn(bars.loc[idx]))
+        if allowed is not None:
+            for column in result.columns:
+                if column not in allowed:
+                    result.at[idx, column] = None
+    final_cols = [c for c in requested_columns if c in result.columns and c in disclosable]
+    return result.loc[:, final_cols].reset_index(drop=True)
+
+
+def query_archive(
+    store, ref, *, codes, start, end, products=None, browse_limits=None, operation="read",
+    columns=None, predicates=(),
+):
     """网页和Notebook共同入口；缺口只解释本次范围，不替代全档案资格。"""
+    store = store.current_daily_permissions()
+    manifest = store.load_manifest(ref)
+    permitted_bars = {}
+    export_allowed = False
     if products is None:
+        bar_products = sorted({
+            entry["product_id"] for entry in manifest.get("table_files", ()) if entry.get("table") == "daily_bars"
+        })
+        denied_error = None
+        allowed_bar_products = []
+        for pid in bar_products:
+            try:
+                ok, fields = product_query_rights(store, manifest, "daily_bars", pid, operation=operation)
+            except AccessDenied as exc:
+                denied_error = exc
+                continue
+            if ok:
+                allowed_bar_products.append(pid)
+                permitted_bars[pid] = fields
+                if operation == "download":
+                    export_allowed = True
+        if bar_products and not allowed_bar_products:
+            if operation == "read" and denied_error is not None:
+                raise denied_error
+            if operation == "download":
+                out_cols = list(columns) if columns is not None else list(ARCHIVE_COLUMNS)
+                return dict(
+                    snapshot_id=ref.snapshot_id,
+                    mode=manifest.get("mode", "free"),
+                    bars=pd.DataFrame(columns=out_cols),
+                    gaps=pd.DataFrame(),
+                    auxiliary_limits=[],
+                    export_allowed=False,
+                )
+        if not bar_products and operation == "download":
+            export_allowed = True
+
         def read(table, fields, product_id=None, *, subjects=None):
-            return store.read_range(
-                ref, table, codes=codes if subjects is None else subjects,
-                start=start, end=end, columns=fields, product_id=product_id,
-            )
+            if table == "daily_bars":
+                frames = []
+                for pid in allowed_bar_products:
+                    if product_id is not None and product_id != pid:
+                        continue
+                    frame = store.read_range(
+                        ref, table, codes=codes if subjects is None else subjects,
+                        start=start, end=end, columns=fields, product_id=pid,
+                    )
+                    frames.append(_mask_product_frame(frame, permitted_bars.get(pid)))
+                return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=fields)
+            table_products = sorted({
+                entry["product_id"] for entry in manifest.get("table_files", ()) if entry.get("table") == table
+            })
+            if product_id is not None:
+                table_products = [pid for pid in table_products if pid == product_id]
+            frames = []
+            for pid in table_products:
+                ok, allowed_fields = product_query_rights(store, manifest, table, pid, operation="read")
+                if not ok:
+                    continue
+                frame = store.read_range(
+                    ref, table, codes=codes if subjects is None else subjects,
+                    start=start, end=end, columns=fields, product_id=pid,
+                )
+                frame = _mask_product_frame(frame, allowed_fields)
+                if table == "calendar":
+                    frame["_calendar_product_markets"] = [_calendar_product_markets(store, pid)] * len(frame)
+                frames.append(frame)
+            return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=fields)
     else:
         from hetu_data.library import read_scoped_product
+
+        export_allowed = True
 
         def read(table, fields, product_id=None, *, subjects=None):
             frames = []
@@ -204,19 +388,33 @@ def query_archive(store, ref, *, codes, start, end, products=None, browse_limits
                 if subjects is not None:
                     bounded = tuple(code for code in bounded if code in subjects)
                 if left <= right:
-                    frames.append(read_scoped_product(
+                    frame = read_scoped_product(
                         store, ref, table, codes=bounded, start=left, end=right, columns=fields, product_id=pid
-                    ))
+                    )
+                    if table == "calendar":
+                        frame["_calendar_product_markets"] = [_calendar_product_markets(store, pid)] * len(frame)
+                    frames.append(frame)
             return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=fields)
 
     bars = read("daily_bars", ARCHIVE_COLUMNS)
     gaps, auxiliary_limits = _archive_query_details(read, bars, codes, start, end)
+    requested_columns = tuple(columns) if columns is not None else ARCHIVE_COLUMNS
+    if products is None and (
+        any(f is not None for f in permitted_bars.values())
+        or (columns is not None and requested_columns != ARCHIVE_COLUMNS)
+        or predicates
+    ):
+        bars = _project_permitted_bars(
+            bars, permitted_bars, requested_columns, tuple(predicates),
+            key_fn=lambda row: row["product_id"],
+        )
     return dict(
         snapshot_id=ref.snapshot_id,
-        mode=store.load_manifest(ref).get("mode", "free"),
+        mode=manifest.get("mode", "free"),
         bars=bars,
         gaps=gaps,
         auxiliary_limits=auxiliary_limits,
+        export_allowed=export_allowed if operation == "download" else None,
     )
 
 
@@ -228,11 +426,13 @@ def _archive_identities(read, start, end, *, tushare_delist_date_exclusive):
     identities = read("securities", _LIFECYCLE_FIELDS)
     if not tushare_delist_date_exclusive or identities.empty:
         return identities, set()
+    # DuckDB can return an all-null Parquet date column as nullable Int32.
+    lifecycle = identities[["ipo_date", "out_date", "source_ref"]].astype("string").fillna("")
     candidates = identities.loc[
         identities.product_id.eq("ts_a_basic")
-        & identities.ipo_date.fillna("").ne("")
-        & identities.out_date.fillna("").between(start.isoformat(), end.isoformat())
-        & identities.source_ref.fillna("").ne("")
+        & lifecycle.ipo_date.ne("")
+        & lifecycle.out_date.between(start.isoformat(), end.isoformat())
+        & lifecycle.source_ref.ne("")
     ]
     if candidates.empty:
         return identities, set()
@@ -313,12 +513,74 @@ def _source_exit_boundaries(identities, tushare_delist_date_exclusive):
     return identities
 
 
+def _calendar_product_markets(owner, product_id):
+    if product_id == "cn_sz_archive_calendar":
+        return ("SZ",)
+    try:
+        product = owner.product(product_id)
+    except AccessDenied:
+        return ()
+    if fixed := product.get("fixed_market"):
+        return (str(fixed),)
+    markets = product.get("markets")
+    return tuple(str(m) for m in markets) if isinstance(markets, (list, tuple)) and markets else ()
+
+
 def _archive_calendar_market(product):
     return "SZ" if product == "cn_sz_archive_calendar" else None
 
 
 def _uses_sz_calendar(market, flags):
     return market == "SZ" and False in flags
+
+
+def _market_calendar_flags(calendar, market, *, sourced_only=False):
+    """Resolve calendar flags for one market, ignoring calendars scoped to unrelated markets."""
+    if calendar.empty:
+        return {}
+    rows = calendar
+    if sourced_only and "source_ref" in rows:
+        sourced = rows.source_ref.fillna("").astype(str).str.strip().ne("")
+        rows = rows.loc[sourced]
+    if rows.empty:
+        return {}
+    general, specific, specific_legacy_only = {}, {}, {}
+    has_product_markets = "_calendar_product_markets" in rows
+    has_row_market = "market" in rows
+    for record in rows.to_dict("records"):
+        day = str(record["date"])
+        flag = _query_boolean(record["is_trading_day"])
+        pid = record.get("product_id")
+        market_value = record.get("market") if has_row_market else None
+        row_market = str(market_value).strip() if pd.notna(market_value) else ""
+        if row_market:
+            declared = (row_market,)
+        elif has_product_markets and record.get("_calendar_product_markets"):
+            declared = tuple(record["_calendar_product_markets"])
+        elif pid == "cn_sz_archive_calendar":
+            declared = ("SZ",)
+        else:
+            declared = ()
+        if declared and market not in declared:
+            continue
+        if declared == (market,):
+            specific.setdefault(day, set()).add(flag)
+            if pid != "cn_sz_archive_calendar":
+                specific_legacy_only[day] = False
+            else:
+                specific_legacy_only.setdefault(day, True)
+        else:
+            general.setdefault(day, set()).add(flag)
+    resolved = {}
+    for day in set(general) | set(specific):
+        if day in specific:
+            if specific_legacy_only.get(day, False):
+                resolved[day] = specific[day] if _uses_sz_calendar(market, specific[day]) else general.get(day)
+            else:
+                resolved[day] = specific[day]
+        else:
+            resolved[day] = general.get(day)
+    return {day: value for day, value in resolved.items() if value is not None}
 
 
 def _archive_calendar_flags(calendar, *, sourced_only=False):
@@ -337,8 +599,10 @@ def _archive_gaps(bars, calendar, identities, status, events, codes, start, end,
                   scoped_status_days=(), accepted_keys=(), unknown_exit_boundaries=()):
     official_dates = set(events.loc[_official_no_trade(events), ["code", "date"]].itertuples(index=False, name=None))
     days = pd.date_range(start, end).strftime("%Y-%m-%d").tolist()
-    calendars, shenzhen_calendar = _archive_calendar_flags(calendar)
-    sz_closed = {day for day, flags in shenzhen_calendar.items() if False in flags}
+    calendars_by_market = {
+        market: _market_calendar_flags(calendar, market, sourced_only=False)
+        for market in {code.rsplit(".", 1)[-1] for code in codes}
+    }
     statuses = {
         (str(code), str(day)): {_query_boolean(v) for v in group.is_suspended}
         for (code, day), group in status.groupby(["code", "date"])
@@ -347,6 +611,10 @@ def _archive_gaps(bars, calendar, identities, status, events, codes, start, end,
     for code in codes:
         own = bars[bars.code.eq(code)]
         identity = identities.loc[identities.code.eq(code), ["ipo_date", "out_date", "source_ref"]]
+        market = code.rsplit(".", 1)[-1]
+        calendars = calendars_by_market.get(market, {})
+        closed = {day for day, flags in calendars.items() if flags == {False}}
+        calendar_conflicts = {day for day, flags in calendars.items() if {True, False} <= flags}
         identity = identity.astype("string").fillna("")
         versions = identity[["ipo_date", "out_date"]].drop_duplicates()
         known = len(versions) == 1 and bool(versions.iloc[0].ipo_date) and identity.source_ref.ne("").all()
@@ -358,7 +626,7 @@ def _archive_gaps(bars, calendar, identities, status, events, codes, start, end,
         traded = set()
         if "_trade" in own:
             traded = set(own.loc[own["_trade"], "date"].astype(str))
-        elif official_dates or halted or (statuses and policy_days) or sz_closed or official_intraday:
+        elif official_dates or halted or (statuses and policy_days) or closed or official_intraday:
             values = own[_BAR_FIELDS]
             traded = set(own.loc[_archive_trade_evidence(values, _valid_archive_bars(values)), "date"].astype(str))
         for day in days:
@@ -375,8 +643,12 @@ def _archive_gaps(bars, calendar, identities, status, events, codes, start, end,
             elif (f"{code}/{day}" in policy_days and True in statuses.get(key, set())
                   and (day in traded or False in statuses[key])):
                 reason = "conflicting_trade_evidence"
-            elif code.endswith(".SZ") and day in sz_closed:
-                reason = "conflicting_trade_evidence" if day in traded else "market_closed"
+            elif day in closed and day in traded:
+                reason = "conflicting_trade_evidence"
+            elif day in calendar_conflicts:
+                reason = "calendar_unknown"
+            elif code.endswith(".SZ") and day in closed:
+                reason = "market_closed"
             elif key in halted:
                 reason = "suspended"
             elif day in observed:
@@ -404,7 +676,7 @@ def _archive_gaps(bars, calendar, identities, status, events, codes, start, end,
             if key in accepted_keys and reason in {"conflicting_trade_evidence", "missing_bar"}:
                 continue
             if reason != "conflicting_trade_evidence" or key not in primary_status_keys or (
-                code.endswith(".SZ") and day in sz_closed
+                day in closed
             ):
                 reasons[reason].append(day)
         if "_incomplete" in own:
@@ -1636,17 +1908,41 @@ def audit_library(store, ref, requirements, *, inventory=None):
     )
 
 
+@lru_cache(maxsize=128)
+def _target_label(path, file_id):
+    size = file_id[2]
+    if size > 16384:
+        with path.open("rb") as stream:
+            head = stream.read(4096)
+            stream.seek(max(0, size - 8192))
+            tail = stream.read(8192)
+        head_text = head.decode("utf-8", errors="ignore")
+        tail_text = tail.decode("utf-8", errors="ignore")
+        tid = re.search(r'"target_id"\s*:\s*"([^"]+)"', head_text)
+        start = re.search(r'"start"\s*:\s*"([^"]+)"', head_text)
+        end = re.search(r'"end"\s*:\s*"([^"]+)"', head_text)
+        scope_match = re.search(r'"target_scope"\s*:\s*', tail_text)
+        if tid and start and end and scope_match:
+            try:
+                target_scope, _ = json.JSONDecoder().raw_decode(tail_text, scope_match.end())
+            except ValueError:
+                target_scope = None
+            if target_scope is not None:
+                if tid.group(1) != path.stem:
+                    raise ValueError("archive target filename does not match its identity")
+                return {"start": start.group(1), "end": end.group(1), "target_scope": target_scope}
+    record = json.loads(path.read_text())
+    if record["target_id"] != path.stem:
+        raise ValueError("archive target filename does not match its identity")
+    return {name: record["requirements"][name] for name in ("start", "end", "target_scope")}
+
+
 def list_archive_targets(store):
     out = []
     base = store.root.resolve() / "archive" / "targets"
     for path in sorted(base.glob("*.json")):
         if not path.name.startswith(".") and path.resolve() == path:
-            record = json.loads(path.read_text())
-            if record["target_id"] != path.stem:
-                raise ValueError("archive target filename does not match its identity")
-            out.append(dict(target_id=record["target_id"], **{
-                name: record["requirements"][name] for name in ("start", "end", "target_scope")
-            }))
+            out.append(dict(target_id=path.stem, **_target_label(path, _file_identity(path))))
     return out
 
 

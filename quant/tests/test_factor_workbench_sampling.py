@@ -11,7 +11,7 @@ from backtest_cases import build_case_store
 from factor_cases import example_query, local_fact_source, local_volume_source
 from hetu_quant.factors import compute_factor
 from hetu_quant.factors.workbench_inputs import visible_evidence
-from test_factor_workbench import open_factors, run_trial
+from test_factor_workbench import compute_button, open_factors, run_trial
 from test_factor_workbench_review import DAY, _calendar_source, _factor, _library, _revoke
 
 
@@ -351,7 +351,7 @@ def test_registered_etf_proxy_is_found_and_dated_by_workbench(tmp_path, monkeypa
     assert row["inputs"][0]["sector_proxy"]["snapshot_id"] == declared.snapshot_id
     page.selectbox(key="factor_source_price_momentum").set_value(quotes.snapshot_id).run()
     assert any("缺获准的行业代理登记" in item.value for item in page.caption)
-    assert page.button(key="factor_compute").disabled
+    assert compute_button(page).disabled
     print("正常工作台 SECTOR", attempt.trial.trade_date, "ETF.SZ", earlier, later, row["value"])
 
 
@@ -404,6 +404,14 @@ def test_native_index_workbench_distinguishes_row_and_close(tmp_path, monkeypatc
         page.button(key="factor_evidence_gap_0").click().run()
         assert "raw/native_index/index_bars.csv" in page.json[0].value
         assert ref.snapshot_id in page.json[0].value
+        page.button(key="factor_evidence_browse").click().run()
+        assert not page.exception
+        selection = page.session_state["factor_browser_selection"]
+        assert (selection.table, selection.source, selection.cutoff) == ("index_bars", source, close_cutoff(DAY))
+        records = page.dataframe[0].value
+        assert records["return_basis"].tolist() == ["price"]
+        assert records["close"].isna().all() and records["amount_cny"].isna().all()
+        print("按指数凭据定位", selection.cutoff, records.to_dict("records"))
         reference, reading = attempt.reference
         assert (reference.source, reference.trade_date) == (source, date.fromisoformat(last))
         assert reading.rows[0]["value"] == pytest.approx(.2)

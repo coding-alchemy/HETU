@@ -548,7 +548,13 @@ def _render_configuration(root: Path, store, experiments: ExperimentStore, *,
         frequency = st.selectbox("调仓规则", ("monthly", "weekly"), key="bt_frequency")
     from hetu_quant.daily_research import local_research_inputs
 
-    snapshots = local_research_inputs(store, selected=st.session_state.get("bt_snapshot"))
+    unreadable = []
+    snapshots = local_research_inputs(
+        store, selected=st.session_state.get("bt_snapshot"),
+        on_unreadable=lambda sid, error: unreadable.append((sid, error)),
+    )
+    for sid, error in unreadable:
+        st.warning(f"快照 {sid} 清单损坏或不可读（{error}），已跳过；其余有效快照仍可选择。")
     if not snapshots:
         st.warning("尚无已发布快照，请先在数据页更新或导入。")
         return
@@ -778,10 +784,22 @@ _CONFIG_WIDGETS = (
     "bt_slippage", "bt_lookback", "bt_as_of",
     "bt_copy_source",
 )
+_COPY_WIDGET_PREFIX = "bt_copy::"
+
+
+def save_backtest_drafts() -> None:
+    """离开配置前保存本轮最新控件值，避免控件卸载时丢失。"""
+    st.session_state["bt_config_draft"] = _effective_config()
+    drafts = st.session_state.setdefault("bt_copy_drafts", {})
+    for key in st.session_state:
+        if key.startswith(_COPY_WIDGET_PREFIX):
+            _, definition_id, field = key.split("::", 2)
+            drafts.setdefault(definition_id, {})[field] = st.session_state[key]
 
 
 def render_backtest_page(root: Path, store) -> None:
     bound = take_click("bt_submit_job")
+    export_click = take_click("bt_export_zip")
     st.header("回测")
     experiments = ExperimentStore(root)
     intent = st.session_state.pop("strategy_to_backtest", None)
@@ -794,7 +812,8 @@ def render_backtest_page(root: Path, store) -> None:
         st.session_state["bt_view"] = "配置回测"
     view = st.radio("回测视图", ("配置回测", "查看已发布结果"), key="bt_view", horizontal=True)
     if view == "查看已发布结果":
-        _render_results(experiments)
+        save_backtest_drafts()
+        _render_results(experiments, export_click=export_click)
         return
     draft = st.session_state.get("bt_config_draft", {})
     for key in _CONFIG_WIDGETS:
@@ -853,7 +872,7 @@ def _recorded_commission(costs: pd.DataFrame, trades: pd.DataFrame) -> float | N
     return None
 
 
-def _render_results(experiments: ExperimentStore) -> None:
+def _render_results(experiments: ExperimentStore, *, export_click: object | None) -> None:
     st.subheader("回测结果")
     run_ids = experiments.list_backtests()
     target = st.session_state.get("bt_result_target")
@@ -996,7 +1015,11 @@ def _render_results(experiments: ExperimentStore) -> None:
     with st.expander("定义与来源"):
         st.json({"definition": definition, "sources": manifest.get("sources", {}),
                  "engine": manifest.get("engine", {})})
-    if st.button("生成回测 ZIP", key="bt_export_zip"):
+    displayed = (ref.root.resolve(), run_id)
+    st.button("生成回测 ZIP", key="bt_export_zip", on_click=bind_click, args=("bt_export_zip", displayed))
+    if export_click is not None and export_click != displayed:
+        st.warning("所选回测已变化，本次未生成 ZIP。请核对当前运行后重新点击。")
+    if export_click == displayed:
         st.session_state.pop("bt_export_payload", None)
         try:
             zip_path = export_backtest(ref, Path(tempfile.mkdtemp(prefix="hetu-bt-export-")))
@@ -1004,13 +1027,13 @@ def _render_results(experiments: ExperimentStore) -> None:
         except Exception as error:  # noqa: BLE001
             st.error(f"回测 {run_id} 导出失败：{type(error).__name__}: {error}")
         else:
-            st.session_state["bt_export_payload"] = (run_id, payload_bytes, zip_path.name)
+            st.session_state["bt_export_payload"] = (run_id, payload_bytes, zip_path.name, displayed)
             st.success(f"已生成 {zip_path.name}")
     cached_export = st.session_state.get("bt_export_payload")
-    if cached_export and (len(cached_export) != 3 or cached_export[0] != run_id):
+    if cached_export and (len(cached_export) != 4 or cached_export[3] != displayed):
         del st.session_state["bt_export_payload"]
     if "bt_export_payload" in st.session_state:
-        _, payload_bytes, name = st.session_state["bt_export_payload"]
+        _, payload_bytes, name, _ = st.session_state["bt_export_payload"]
         st.download_button(
             "下载 ZIP",
             data=payload_bytes,
@@ -1075,7 +1098,7 @@ def _render_copy(store, experiments, definitions) -> None:
             value = original.protocol["costs"].get(parts[-1])
         if value is not None:
             changed[field] = st.number_input(field, value=draft.get(field, value), min_value=type(value)(0),
-                                             key=f"bt_copy::{selected}::{field}")
+                                             key=f"{_COPY_WIDGET_PREFIX}{selected}::{field}")
     drafts[selected] = changed
     try:
         candidate, differences = copy_backtest_definition(experiments, selected, changed)

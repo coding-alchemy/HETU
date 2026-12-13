@@ -1,4 +1,5 @@
 import json
+import os
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -119,6 +120,41 @@ def test_listing_reads_small_published_summaries(tmp_path, source_facts, monkeyp
     assert summaries[0]["library_id"] == ref.library_id
 
 
+def test_product_labels_reuse_only_intact_unchanged_summaries(tmp_path, source_facts, monkeypatch):
+    from hetu_data.library import library_read_scope, list_libraries
+
+    shard = _shard(tmp_path / "history", source_facts, START)
+    store = DataStore(tmp_path / "library")
+    ref = publish_library(store, asset_snapshots=(shard,))
+    summary = store.root / "libraries" / ref.library_id / "summary.json"
+    indexes = tmp_path / "index"
+    expected = list_libraries(store)[0]
+    del expected["sources"]
+    expected["product_ids"] = ["ts_a_daily"]
+    reads = []
+    original = Path.open
+
+    def track(path, mode="r", *args, **kwargs):
+        if path.parent == summary.parent and "r" in mode:
+            reads.append(path.name)
+        return original(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", track)
+    for _ in range(2):
+        with library_read_scope(index_dir=indexes):
+            assert list_libraries(store, product_labels=True) == [expected]
+    assert reads == ["summary.json"]
+    index, = indexes.glob("*.label-index")
+    index.write_bytes(b"damaged")
+    with library_read_scope(index_dir=indexes):
+        assert list_libraries(store, product_labels=True) == [expected]
+        assert reads == ["summary.json"] * 2
+        summary.write_text("{")
+        failures = []
+        assert not list_libraries(store, product_labels=True, on_unreadable=lambda name, _: failures.append(name))
+        assert failures == [ref.library_id]
+
+
 def test_library_read_has_own_expiry(tmp_path, source_facts):
     root = tmp_path / "history"
     shard = _shard(root, source_facts, START)
@@ -138,6 +174,49 @@ def test_library_read_has_own_expiry(tmp_path, source_facts):
     path.write_text(json.dumps(document))
     with pytest.raises(AccessDenied):
         query_library(DataStore(root), ref, **selection)
+
+
+def test_browser_reuses_only_unchanged_entitlements(tmp_path, source_facts, monkeypatch):
+    from hetu_data.library import _product_read_scope, library_read_scope
+
+    root = tmp_path / "history"
+    _shard(root, source_facts, START)
+    path = root / "data-entitlements.json"
+    original = path.read_bytes()
+    store = DataStore(root)
+    product = store.product("ts_a_daily")
+    reads = []
+    read = Path.read_text
+
+    def track(file, *args, **kwargs):
+        if file == path:
+            reads.append(file)
+        return read(file, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", track)
+    with library_read_scope(index_dir=tmp_path / "index"):
+        store.check_access("paid", product, operation="read")
+        store.check_access("paid", product, operation="read")
+        assert reads == [path]
+        path.write_bytes(original.replace(b'"read"', b'"none"'))
+        with pytest.raises(AccessDenied):
+            store.check_access("paid", product, operation="read")
+        path.write_bytes(original)
+        store.check_access("paid", product, operation="read")
+        assert len(reads) == 3
+    with library_read_scope(index_dir=tmp_path / "index"):
+        store.check_access("paid", product, operation="read")
+        assert len(reads) == 4
+        def scope(codes):
+            return _product_read_scope(store, "ts_a_daily", codes=codes, start=START, end=END)
+
+        assert scope(CODES) == (CODES, START, END)
+        assert scope(("OTHER.SH",)) is None
+        path.write_bytes(original.replace(b"SYNTH.SH", b"OTHER.SH"))
+        assert scope(CODES) is None
+        assert scope(("OTHER.SH",)) == (("OTHER.SH",), START, END)
+        path.write_bytes(original)
+        assert scope(CODES) == (CODES, START, END)
 
 
 def test_library_reads_full_day_events_without_hiding_trade(tmp_path, source_facts):
@@ -165,10 +244,7 @@ def test_library_reads_full_day_events_without_hiding_trade(tmp_path, source_fac
     assert ("suspended", END.isoformat()) in gaps
 
 
-def test_restored_library_can_republish_verified_revision(tmp_path, source_facts):
-    from hetu_data.archive import backup_library
-
-    root = tmp_path / "source"
+def _corrected_shards(root, source_facts):
     old = _shard(root, source_facts, START)
     new = _shard(root, source_facts, START, price=11, refresh=True)
     rule = dict(root=str(root), product_id="ts_a_daily", table="daily_bars",
@@ -177,6 +253,40 @@ def test_restored_library_can_republish_verified_revision(tmp_path, source_facts
                 evidence_ref="evidence/revision.json")
     (root / rule["evidence_ref"]).write_text(json.dumps(rule))
     new["revision_selections"] = [rule]
+    return old, new
+
+
+def test_large_library_keeps_locked_members_and_revision(tmp_path, source_facts, monkeypatch):
+    from hetu_data import library
+    from hetu_data.store import SnapshotTamperedError
+
+    root = tmp_path / "source"
+    old, new = _corrected_shards(root, source_facts)
+    store = DataStore(root)
+    ref = publish_library(store, asset_snapshots=(old, new))
+    full = load_library(store, ref)
+    # Force the ordinary publication to span multiple blocks, without changing its contents.
+    monkeypatch.setattr(library, "_INDEX_BLOCK", 512)
+    with library.library_read_scope():
+        metadata = library.library_metadata(store, ref)
+        assert metadata == {key: value for key, value in full.items() if key != "table_files"}
+        frame = library._read_library_range(
+            store, metadata, "daily_bars", codes=CODES, start=START, end=END, columns=("close_raw", "snapshot_id"),
+        )
+        assert frame.to_dict("records") == [{"close_raw": 11, "snapshot_id": new["snapshot_id"]}]
+        # An explicit complete read must still contain the full index.
+        assert load_library(store, ref) == full
+        member = root / "snapshots" / new["snapshot_id"] / "manifest.json"
+        member.write_bytes(member.read_bytes() + b" ")
+        with pytest.raises(SnapshotTamperedError):
+            list(library.selected_snapshot_assets(store, ref, "daily_bars"))
+
+
+def test_restored_library_can_republish_verified_revision(tmp_path, source_facts):
+    from hetu_data.archive import backup_library
+
+    root = tmp_path / "source"
+    old, new = _corrected_shards(root, source_facts)
     grant = root / "data-entitlements.json"
     doc = json.loads(grant.read_text())
     doc["grants"][0]["allowed_operations"].append("backup")
@@ -227,6 +337,20 @@ def test_listed_tushare_identity_and_auxiliary_permission(tmp_path, source_facts
     else:
         assert result["gaps"].empty
         assert result["auxiliary_limits"] == []
+        # A still-listed stock can have a completely null exit-date column in Parquet.
+        basis = "evidence/lifecycle.json"
+        (root / basis).write_text(json.dumps(dict(
+            purpose="daily_archive", primary_product_id="ts_a_daily", compared_product_ids=["cn_a_daily"],
+            fields=["amount_cny"], codes=CODES, start=str(START), end=str(END), basis="synthetic archive",
+            tushare_delist_date_exclusive=True,
+        )))
+        fixed = publish_library(store, asset_snapshots=(dict(
+            root=str(root), snapshot_id=snapshot.snapshot_id, tables=["daily_bars", "securities"],
+            source_policy=dict(primary_product_id="ts_a_daily", basis_ref=basis),
+        ),))
+        observed = query_library(store, fixed, codes=CODES, start=START, end=START)
+        assert observed["bars"].close_raw.tolist() == [10]
+        assert observed["gaps"].empty and not observed["auxiliary_limits"]
     pd.testing.assert_frame_equal(
         result["bars"], query_library_sql(store, result["selection"], "SELECT * FROM daily_bars"), check_dtype=False,
     )
@@ -375,3 +499,102 @@ def test_browse_business_dates_and_name_scope(tmp_path):
     assert lookup_objects(store, directory, scopes=scopes, needle="同名") == [
         ("SYNTH.SH", "同名测试", "synthetic_names"), ("SYNTH.SZ", "同名测试", "synthetic_names")
     ]
+
+
+def test_range_index_reuses_locks_but_rechecks_grants_and_files(tmp_path, source_facts, monkeypatch):
+    from hetu_data import library
+    from hetu_data.store import SnapshotTamperedError, _partition_digest
+
+    # Publish both code/month partitions and a shared year file, as in a mixed archive.
+    root = tmp_path / "source"
+    config = DataStore(root).config
+    config["products"]["ts_a_daily"].pop("storage_layout")
+    (root / "data-products.json").write_text(json.dumps(config))
+    old, new = _corrected_shards(root, source_facts)
+    year = _shard(tmp_path / "annual", source_facts, END, price=12)
+    store = DataStore(tmp_path / "library")
+    ref = publish_library(store, asset_snapshots=(old, new, year))
+    member = root / "snapshots" / new["snapshot_id"] / "manifest.json"
+    parquet = next((member.parent / "tables/daily_bars").glob("*.parquet"))
+    manifest_bytes = member.read_bytes()
+    parquet_bytes = parquet.read_bytes()
+    monkeypatch.setattr(library, "_RANGE_INDEX_MIN", 1)
+    reads = []
+    parquet_checks = []
+    original_open = Path.open
+
+    def track(path, *args, **kwargs):
+        if path.name == "manifest.json":
+            reads.append(path)
+        elif path.suffix == ".parquet" and "r" in kwargs.get("mode", args[0] if args else "r"):
+            parquet_checks.append(path)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", track)
+
+    def read(codes=CODES, left=START, right=END):
+        with library.library_read_scope(index_dir=tmp_path / "index"):
+            return library.read_library_range(
+                store, ref, "daily_bars", codes=codes, start=left, end=right,
+                columns=("date", "close_raw", "snapshot_id"),
+            ).to_dict("records")
+
+    first = dict(date=str(START), close_raw=11, snapshot_id=new["snapshot_id"])
+    last = dict(date=str(END), close_raw=12, snapshot_id=year["snapshot_id"])
+    assert read() == [first, last]
+    assert member in reads
+    assert parquet in parquet_checks
+    reads.clear()
+    parquet_checks.clear()
+    _partition_digest.cache_clear()
+    assert read(("OTHER.SH",)) == []
+    assert read(right=START) == [first]
+    assert read(left=END) == [last]
+    assert not reads
+    assert not parquet_checks
+
+    # The on-disk verification record must be disposable, even with a cold process cache.
+    verified, = (tmp_path / "index").glob("*.verified")
+    verified.write_bytes(b"damaged")
+    _partition_digest.cache_clear()
+    assert read() == [first, last]
+    assert parquet in parquet_checks
+    parquet_checks.clear()
+    _partition_digest.cache_clear()
+    assert read() == [first, last]
+    assert not parquet_checks
+
+    index, = (tmp_path / "index").glob("*.ranges")
+    index.write_bytes(b"damaged")
+    assert read() == [first, last]
+    assert member in reads
+
+    grant = root / "data-entitlements.json"
+    original = grant.read_bytes()
+    grant.write_bytes(original.replace(b'"read"', b'"none"'))
+    with pytest.raises(AccessDenied):
+        read()
+    grant.write_bytes(original)
+    assert read() == [first, last]
+    stamp = parquet.stat()
+    changed = bytearray(parquet_bytes)
+    changed[len(changed) // 2] ^= 1
+    parquet.write_bytes(changed)
+    os.utime(parquet, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    _partition_digest.cache_clear()
+    with pytest.raises(SnapshotTamperedError):
+        read()
+    parquet.write_bytes(parquet_bytes + b" ")
+    with pytest.raises(SnapshotTamperedError):
+        read()
+    parquet.write_bytes(parquet_bytes)
+    assert read() == [first, last]
+    member.write_bytes(manifest_bytes + b" ")
+    with pytest.raises(SnapshotTamperedError):
+        read()
+    # A different security does not select the damaged code/month member.
+    assert read(("OTHER.SH",)) == []
+    index.write_bytes(b"damaged")
+    assert read(("OTHER.SH",)) == []
+    with pytest.raises(SnapshotTamperedError):
+        read()

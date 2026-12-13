@@ -1,6 +1,7 @@
 """Focused end-to-end witnesses for the workbench review."""
 
 import json
+import pickle
 import re
 from collections import Counter
 from dataclasses import replace
@@ -19,7 +20,7 @@ from hetu_quant.factors.core import MissingFact
 from hetu_quant.factors.workbench import build_trial
 from hetu_quant.factors.workbench_inputs import preview_inputs
 from hetu_quant.ui.factor_navigation import _scopes
-from test_factor_workbench import choose_factor, load_teaching, open_factors, run_trial, select_teaching
+from test_factor_workbench import choose_factor, compute_button, load_teaching, open_factors, run_trial, select_teaching
 
 DAY = date(2024, 4, 1)
 
@@ -169,6 +170,33 @@ def _names(path, *codes):
     )
 
 
+@pytest.mark.parametrize("changed_lookup", [None, "source", "date", "term"])
+def test_data_browser_applies_current_candidate_for_active_lookup(tmp_path, monkeypatch, changed_lookup):
+    first, a = _names(tmp_path / "names_a", "SYNTH.SH")
+    second, b = _names(tmp_path / "names_b", "KEEP.SH")
+    lib = _library(first, (first, a), (second, b))
+    page = open_factors(monkeypatch, tmp_path)
+    monkeypatch.setenv("HETU_DATA_ROOT", str(first.root))
+    _browse(page, lib, "securities")
+    _query(page)
+    page.text_input(key="factor_browser_search").set_value("样本").run()
+    page.button(key="factor_browser_find").click().run()
+
+    page.selectbox(key="factor_browser_match").set_value(("SYNTH.SH", "样本名称", "local_names"))
+    if changed_lookup == "source":
+        page.selectbox(key="factor_browser_source").set_value(f"快照 · {a.snapshot_id}")
+    elif changed_lookup == "date":
+        old_day = date(2019, 12, 31)
+        page.date_input(key="factor_browser_dates").set_value((old_day, old_day))
+        page.button(key="factor_browser_query_submit").click()
+    elif changed_lookup == "term":
+        page.text_input(key="factor_browser_search").set_value("SYNTH.SH")
+    page.button(key="factor_browser_apply_candidate").click().run()
+
+    assert not page.exception
+    assert page.text_input(key="factor_browser_codes").value == ("A.SH" if changed_lookup else "SYNTH.SH")
+
+
 @pytest.mark.parametrize("browser", [False, True], ids=["factor", "data-browser"])
 def test_object_candidates_are_live_on_rerender_and_apply(tmp_path, monkeypatch, browser):
     first, a = _names(tmp_path / "names_a", "SYNTH.SH")
@@ -247,11 +275,15 @@ def test_known_parameters_and_constraints_use_the_same_entrypoint(tmp_path, monk
             assert not page.session_state["factor_attempts"]
             continue
         assert any(field in message.value for message in page.error)
-        assert not [button for button in page.button if button.key == "factor_compute" and not button.disabled]
+        assert not [
+            button for button in page.button if button.label in ("计算因子", "复算示例") and not button.disabled
+        ]
         assert not page.session_state["factor_attempts"]
 
 
 def test_bring_in_requires_explicit_etf_benchmark(tmp_path, monkeypatch):
+    from datetime import time
+
     first, bars = local_volume_source(tmp_path / "etf", code="ETF.SH")
     _, example, _ = example_query("etf_tracking_error")
     nav = next(rows for table, rows in example["tables"].items() if "nav" in table)
@@ -279,8 +311,15 @@ def test_bring_in_requires_explicit_etf_benchmark(tmp_path, monkeypatch):
     assert page.date_input(key="factor_date_etf_tracking_error").value == DAY
     assert page.selectbox(key="factor_source_etf_tracking_error").value == lib.library_id
     assert any("请补选基准" in item.value for item in page.error)
-    assert not [button for button in page.button if button.key == "factor_compute" and not button.disabled]
+    assert not [button for button in page.button if button.label in ("计算因子", "复算示例") and not button.disabled]
     page.text_input(key="factor_imported_benchmark_etf_tracking_error").set_value("样本").run()
+    # 两份名称登记均于当日 18:00 才取得，默认 15:00 不得通过这些名称确认基准。
+    cutoff = page.time_input(key="factor_cutoff_etf_tracking_error")
+    assert cutoff.value == time(15)
+    assert any("基准未找到" in item.value for item in page.caption)
+    assert compute_button(page).disabled
+    cutoff.set_value(time(18)).run()
+    assert not page.session_state["factor_attempts"]
     picker = page.selectbox(key="factor_pick_etf_tracking_error")
     assert len(picker.options) == 2 and any(" · B · " in label for label in picker.options)
     selected = next(label for label in picker.options if " · C · " in label)
@@ -636,6 +675,13 @@ def test_browse_coverage_uses_applicable_market_calendar(tmp_path, monkeypatch):
         print(expected, [row["value"] for row in result.rows], result.gaps)
     assert any("交易日历缺失或冲突" in item.value for item in page.caption)
     print("A.SH 2024-04-01 1/1 with SH/general open; 1/1 with SZ closed added; unknown with applicable conflict")
+    second, b = local_volume_source(tmp_path / "sz-bar", code="A.SZ")
+    ref = _library(first, (second, b), (sz, sz_ref))
+    _browse(page, ref, "daily_bars", code="A.SZ")
+    _query(page)
+    assert page.dataframe[0].value["amount_cny"].tolist() == [15_000_000]
+    assert any("实有 1，应有数量未知" in item.value for item in page.caption)
+    assert any("conflicting_trade_evidence" in item.value and "A.SZ" in item.value for item in page.json)
 
 
 @pytest.mark.parametrize(
@@ -651,7 +697,7 @@ def test_catalog_history_factors_render_their_production_series(tmp_path, monkey
     page.selectbox(key="factor_output_kind").set_value("带日期序列").run()
     select_teaching(page, factor)
     run_trial(page)
-    assert page.dataframe[0].value[["读数", "单位"]].values.tolist() == [[value, "百分点"]]
+    assert page.dataframe[0].value[["读数", "单位"]].values.tolist() == [[value, "分位（0–100）"]]
     chart, = page.get("vega_lite_chart")
     chart_data = pa.ipc.open_stream(chart.proto.datasets[0].data.data).read_all().to_pandas()
     points = page.dataframe[-1].value
@@ -998,7 +1044,7 @@ def test_preview_reports_denied_proof_field_before_run(tmp_path, monkeypatch):
     page.text_input(key="factor_subjects_traded_amount").set_value("A.SH").run()
     checks = [item.value for item in page.markdown if "补证字段未获准" in item.value]
     assert any("amount_cny" in line and "factor_proofs" in line for line in checks), checks
-    assert not page.button(key="factor_compute").disabled
+    assert not compute_button(page).disabled
     run_trial(page)
     attempt = next(iter(page.session_state["factor_attempts"].values()))
     assert not attempt.result.rows and any("补证字段未获准" in gap["reason"] for gap in attempt.result.gaps)
@@ -1111,13 +1157,13 @@ def test_pair_configuration_is_rejected_before_production(tmp_path, monkeypatch,
     select_teaching(page, factor)
     key = f"factor_parameters_{factor}_默认"
     page.text_area(key=key).set_value(json.dumps(invalid)).run()
-    button = next((button for button in page.button if button.key == "factor_compute"), None)
+    button = next((button for button in page.button if button.label in ("计算因子", "复算示例")), None)
     print(factor, invalid, "可提交", button is not None and not button.disabled)
     assert button is None or button.disabled
     assert any(f"参数错误 · {field}" in error.value for error in page.error)
     assert calls == [] and not page.session_state["factor_attempts"]
     page.text_area(key=key).set_value(json.dumps(valid)).run()
-    assert not page.button(key="factor_compute").disabled
+    assert not compute_button(page).disabled
     run_trial(page)
     assert calls == [valid]
     print(factor, "合法边界", calls)
@@ -1360,6 +1406,7 @@ def test_browse_uses_selected_revision_before_projecting_amount(tmp_path, monkey
 
 
 def test_result_daily_source_ref_tracks_current_permission(tmp_path, monkeypatch):
+    from hetu_quant.factors.workbench_inputs import visible_evidence
     from hetu_quant.ui import factor_navigation, factor_page
 
     store, ref = local_volume_source(tmp_path / "volume", code="A.SH")
@@ -1370,13 +1417,14 @@ def test_result_daily_source_ref_tracks_current_permission(tmp_path, monkeypatch
     permission = config["products"]["factor_daily"]["permission"]
     ref_text = "raw/factor_daily/daily_bars.csv"
     config_path.write_text(json.dumps(config))
-    downloads, calls = [], []
+    downloads, callbacks, calls = [], [], []
     download_button = factor_navigation.st.download_button
     compute = factor_page._compute_trial
 
     def record_download(label, data, **kwargs):
         if label == "下载该项获准证据":
-            downloads.append(data)
+            callbacks.append(data)
+            downloads.append(data().decode("utf-8"))
         return download_button(label, data, **kwargs)
 
     def record_compute(trial, root):
@@ -1412,11 +1460,177 @@ def test_result_daily_source_ref_tracks_current_permission(tmp_path, monkeypatch
         print("source_ref allowed", allowed, "result/detail/download path counts", counts[-1])
         page.button(key="factor_return_to_draft").click().run()
     assert all(count > 0 for count in counts[0]) and counts[1] == (0, 0, 0) and counts[0] == counts[2]
+    permission["allowed_operations"] = ["read"]
+    config_path.write_text(json.dumps(config))
+    page.button(key="factor_evidence_row_0").click().run()
+    assert ref_text in "\n".join(section.value for section in page.json)
+    assert not any(item.label == "下载该项获准证据" for item in page.get("download_button"))
+    page.button(key="factor_return_to_draft").click().run()
+    permission.pop("allowed_operations")
+    permission["export_fields"] = ["code", "date", "amount_cny"]
+    config_path.write_text(json.dumps(config))
+    page.button(key="factor_evidence_row_0").click().run()
+    assert ref_text in "\n".join(section.value for section in page.json)
+    assert ref_text not in downloads[-1] and "15000000" in downloads[-1]
+    page.button(key="factor_return_to_draft").click().run()
+    permission.pop("export_fields")
+    config_path.write_text(json.dumps(config))
+    page.button(key="factor_evidence_row_0").click().run()
+    old_download = callbacks[-1]
+    attempt, = page.session_state["factor_attempts"].values()
+    assert attempt.trial.source == ref and not attempt.trial.archive_replay
+    original = store.root / "evidence" / "factor-original.json"
+    original_bytes, frozen = original.read_bytes(), pickle.dumps(attempt.result)
+    initial_bytes = old_download()
+    evidence = tmp_path / "merged-quote-readbacks"
+    evidence.mkdir()
+    coords = ["code", "date"]
+    stages = (
+        ("initial", {}),
+        ("export_fields", {"export_fields": coords}),
+        ("allowed_export_fields", {"allowed_export_fields": coords}),
+        ("intersection", {"export_fields": [*coords, "amount_cny"], "allowed_export_fields": coords}),
+        ("restored", {}),
+    )
+    for stage, limits in stages:
+        for field_scope in ("export_fields", "allowed_export_fields"):
+            permission.pop(field_scope, None)
+        permission.update(limits)
+        config_path.write_text(json.dumps(config))
+        callbacks.clear()
+        page.run()
+        assert not page.exception
+        current_download, = callbacks
+        shown, = [json.loads(section.value) for section in page.json if '"inputs"' in section.value]
+        viewed = visible_evidence(store, attempt.trial, attempt.result, row_index=0, operation="view")
+        assert viewed["permitted"] and viewed["item"] == shown
+        assert shown["value"] == 15_000_000
+        assert shown["inputs"][0]["amount_cny"] == 15_000_000
+        assert "factor-original.json" in json.dumps(shown)
+        api = visible_evidence(store, attempt.trial, attempt.result, row_index=0, operation="download")
+        assert api["permitted"]
+        prior, current = old_download(), current_download()
+        attachment = json.loads(prior)
+        assert attachment == api["item"] and prior == current
+        assert {key: attachment["inputs"][0][key] for key in coords} == {"code": "A.SH", "date": str(DAY)}
+        if limits:
+            assert set(attachment["inputs"][0]) <= {"code", "date", "available_at"}
+            assert not {"value", "unit", "components"} & attachment.keys()
+            for restricted in (b"15000000", b"amount_cny", b"factor-original.json", ref_text.encode()):
+                assert restricted not in prior
+        else:
+            assert prior == initial_bytes
+            assert attachment["value"] == attachment["inputs"][0]["amount_cny"] == 15_000_000
+        for name, report in (("page", shown), ("view", viewed), ("download", api)):
+            (evidence / f"{stage}-{name}.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))
+        (evidence / f"{stage}-old.json").write_bytes(prior)
+        (evidence / f"{stage}-new.json").write_bytes(current)
+        assert original.read_bytes() == original_bytes
+        assert pickle.dumps(attempt.result) == frozen
+        assert len(calls) == len(page.session_state["factor_attempts"]) == 1
+        print(stage, ref.snapshot_id, "page", shown["value"], "download", attachment)
+    page.button(key="factor_return_to_draft").click().run()
     permission["allow_export"] = False
     config_path.write_text(json.dumps(config))
     page.button(key="factor_evidence_row_0").click().run()
     assert not any(item.label == "下载该项获准证据" for item in page.get("download_button"))
     assert len(calls) == len(page.session_state["factor_attempts"]) == 1
+
+
+def test_merged_quote_export_keeps_independent_field_and_agreeing_original(tmp_path, monkeypatch):
+    from hetu_quant.factors.workbench_inputs import visible_evidence
+    from hetu_quant.ui import factor_navigation
+
+    amount_asset = local_volume_source(tmp_path / "amount", code="A.SH")
+    close_asset = local_volume_source(
+        tmp_path / "close", code="A.SH", daily_product="factor_close",
+        close_by_date={"2024-03-29": 10, str(DAY): 12},
+    )
+    configs = {}
+    for (owner, _), product in ((amount_asset, "factor_daily"), (close_asset, "factor_close")):
+        path = owner.root / "data-products.json"
+        config = json.loads(path.read_text())
+        for definition in config["products"].values():
+            definition["permission"]["allow_export"] = True
+        permission = config["products"][product]["permission"]
+        if product == "factor_daily":
+            permission["allowed_fields"] = ["code", "date", "amount_cny"]
+        path.write_text(json.dumps(config))
+        configs[product] = path, config, permission
+    store, _ = amount_asset
+    source = _library(store, amount_asset, close_asset)
+    button = factor_navigation.st.download_button
+    callbacks = []
+
+    def capture(label, data, **kwargs):
+        if label == "下载该项获准证据":
+            callbacks.append(data)
+        return button(label, data, **kwargs)
+
+    monkeypatch.setattr(factor_navigation.st, "download_button", capture)
+    page = open_factors(monkeypatch, tmp_path)
+    monkeypatch.setenv("HETU_DATA_ROOT", str(store.root))
+    choose_factor(page, "amihud_illiquidity")
+    page.selectbox(key="factor_source_amihud_illiquidity").set_value(source.library_id).run()
+    page.text_input(key="factor_subjects_amihud_illiquidity").set_value("A.SH")
+    page.date_input(key="factor_date_amihud_illiquidity").set_value(DAY)
+    page.number_input(key="factor_param_amihud_illiquidity_window").set_value(1).run()
+    run_trial(page)
+    attempt, = page.session_state["factor_attempts"].values()
+    assert attempt.trial.source == source and not attempt.trial.archive_replay
+    page.button(key="factor_evidence_row_0").click().run()
+    old_download, = callbacks
+    initial = old_download()
+    full = json.loads(initial)
+    assert full["value"] == pytest.approx(0.2 / 15_000_000)
+    last = full["inputs"][-1]
+    quotes = last["field_evidence"]
+    assert (last["close_raw"], last["close"], last["amount_cny"]) == (12, 12, 15_000_000)
+    assert quotes["close_raw"]["product_id"] == "factor_close"
+    first = quotes["amount_cny"]["product_id"]
+    assert {witness["product_id"] for witness in quotes["amount_cny"]["corroborating_sources"]} == {
+        "factor_daily", "factor_close",
+    }
+
+    evidence = tmp_path / "mixed-quote-readbacks"
+    evidence.mkdir()
+    (evidence / "initial.json").write_bytes(initial)
+    for stage, product, restriction, fields in (
+        ("agreeing-copy", first, "export_fields", ["code", "date", "close_raw"]),
+        ("price-restricted", "factor_close", "export_fields", ["code", "date"]),
+        ("price-download-revoked", "factor_close", "allowed_operations", ["read"]),
+    ):
+        path, config, permission = configs[product]
+        permission[restriction] = fields
+        path.write_text(json.dumps(config))
+        callbacks.clear()
+        page.run()
+        assert not page.exception
+        shown, = [json.loads(section.value) for section in page.json if '"inputs"' in section.value]
+        assert shown == full
+        current_download, = callbacks
+        attachment = old_download()
+        item = json.loads(attachment)
+        assert attachment == current_download()
+        assert item == visible_evidence(
+            store, attempt.trial, attempt.result, row_index=0, operation="download",
+        )["item"]
+        assert item["inputs"][-1]["amount_cny"] == 15_000_000
+        amount_proof = item["inputs"][-1]["field_evidence"]["amount_cny"]
+        assert all(witness["product_id"] != product for witness in amount_proof["corroborating_sources"])
+        assert amount_proof.get("product_id") != product
+        if stage == "agreeing-copy":
+            assert item["value"] == full["value"]
+            assert item["inputs"][-1]["close"] == 12
+        else:
+            assert not {"value", "unit", "components"} & item.keys()
+            for price in (b'"close"', b'"close_raw"', b"close_derived_from", b"raw/factor_close"):
+                assert price not in attachment
+        (evidence / f"{stage}.json").write_bytes(attachment)
+        print(stage, source.library_id, "page", shown["value"], "download", item)
+        permission.pop(restriction)
+        path.write_text(json.dumps(config))
+    assert old_download() == initial
 
 
 @pytest.mark.parametrize(("factor_id", "entry", "step", "value"), [
@@ -1449,7 +1663,7 @@ def test_grid_parameters_block_before_preview_and_execution(tmp_path, monkeypatc
         page.number_input(key=f"factor_param_{factor_id}_step").set_value(0.0).run()
     else:
         page.text_area(key=raw_key).set_value(json.dumps(dict(parameters, step=0.0))).run()
-    button = next((button for button in page.button if button.key == "factor_compute"), None)
+    button = next((button for button in page.button if button.label in ("计算因子", "复算示例")), None)
     print(entry, "invalid", [error.value for error in page.error], "preview calls", len(previews))
     assert button is None or button.disabled
     assert any("参数错误 · step" in error.value for error in page.error)
@@ -1729,6 +1943,39 @@ def test_calendar_product_range_is_separate_from_page_dates(tmp_path, monkeypatc
     page.run()
     assert any("产品获准数据范围 未知" in caption.value for caption in page.caption)
     print("calendar without date permission: product range unknown")
+    config["products"]["sessions"]["permission"].pop("allowed_fields")
+    config_path.write_text(json.dumps(config))
+    missing = date(2024, 4, 4)
+    page.date_input(key="factor_browser_dates").set_value((missing, missing))
+    _query(page)
+    assert any(str(missing) in item.value and "没有查到可读的交易日历记录" in item.value for item in page.info)
+
+
+def test_calendar_query_excludes_other_market_records(tmp_path, monkeypatch):
+    store, ref = build_case_store(tmp_path / "calendar", {
+        "csvs": {"calendar": f"date,is_trading_day\n{DAY},False\n"},
+        "table_products": {"calendar": ("beijing_calendar", "calendar")},
+        "permissions": {"calendar": {"allowed_uses": ["factor_calculation"]}},
+        "root_config": True,
+        "obtained_at": "2024-04-01T15:00:00+08:00",
+    })
+    path = store.root / "data-products.json"
+    config = json.loads(path.read_text())
+    config["products"]["beijing_calendar"]["markets"] = ["BJ"]
+    path.write_text(json.dumps(config))
+    library = _library(store, (store, ref))
+    page = open_factors(monkeypatch, tmp_path)
+    monkeypatch.setenv("HETU_DATA_ROOT", str(store.root))
+    _browse(page, library, "calendar", code="A.SZ")
+    page.selectbox(key="factor_browser_market").set_value("SZ")
+    _query(page)
+    assert any("没有查到可读的深市交易日历记录" in item.value for item in page.info)
+    assert not page.dataframe
+    page.text_input(key="factor_browser_codes").set_value("B.BJ")
+    page.selectbox(key="factor_browser_market").set_value("BJ")
+    _query(page)
+    assert any("北交所交易日历记录标记为休市" in item.value for item in page.info)
+    assert page.dataframe[0].value["product_id"].tolist() == ["beijing_calendar"]
 
 
 @pytest.mark.parametrize(("factor_id", "expected", "dates"), [
@@ -1989,7 +2236,7 @@ def test_local_missing_quote_shows_selected_input_state(tmp_path, monkeypatch):
     page.selectbox(key="factor_source_price_momentum").set_value(ref.snapshot_id).run()
     page.text_input(key="factor_subjects_price_momentum").set_value("A.SH").run()
     page.date_input(key="factor_date_price_momentum").set_value(date(2024, 3, 29)).run()
-    assert not page.button(key="factor_compute").disabled
+    assert not compute_button(page).disabled
     run_trial(page)
     assert not page.exception
     attempt = list(page.session_state["factor_attempts"].values())[-1]
@@ -2089,7 +2336,7 @@ def test_incoming_restores_local_before_merge(tmp_path, monkeypatch):
     assert page.date_input(key="factor_date_up_amount_share").value == DAY
     # 带入后已是本地试算：配置不再标示例，主动作回到「计算因子」。
     assert "离线合成示例" not in " ".join(item.value for item in page.caption)
-    assert page.button(key="factor_compute").label == "计算因子"
+    assert compute_button(page).label == "计算因子"
 
     run_trial(page)
     attempts = list(page.session_state["factor_attempts"].values())
@@ -2195,4 +2442,14 @@ def test_normal_data_navigation_after_evidence(tmp_path, monkeypatch):
     assert "factor_evidence_location" not in page.session_state
     browse_modes = next((list(item.options) for item in page.radio if item.key == "factor_data_mode"), [])
     assert {"档案与维护", "因子输入"} <= set(browse_modes)
+    assert page.radio(key="factor_data_mode").value == "因子输入"
+    assert page.selectbox(key="factor_browser_source").value == f"快照 · {gap_ref.snapshot_id}"
+    assert page.selectbox(key="factor_browser_table").value == "daily_bars"
+    assert page.text_input(key="factor_browser_codes").value == WORKBENCH_CODE
+    assert page.date_input(key="factor_browser_dates").value == (monday.trial.trade_date,) * 2
+    selection = page.session_state["factor_browser_selection"]
+    assert (selection.source, selection.table, selection.subjects, selection.start, selection.end) == (
+        gap_ref, "daily_bars", (WORKBENCH_CODE,), monday.trial.trade_date, monday.trial.trade_date,
+    )
     assert tuple(page.session_state["factor_attempts"]) == attempts_before
+    assert any("已提交" in item.value for item in page.caption)

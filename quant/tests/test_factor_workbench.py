@@ -1,7 +1,9 @@
 import json
+import os
 from dataclasses import replace
-from datetime import date, time
+from datetime import date, datetime, time
 from pathlib import Path
+from threading import Event, current_thread
 
 import pytest
 from streamlit.testing.v1 import AppTest
@@ -19,13 +21,26 @@ def open_factors(monkeypatch, tmp_path, evidence=None):
 
 
 
+def compute_button(page):
+    return next(button for button in page.button if button.label in ("计算因子", "复算示例"))
+
+
 def run_trial(page):
-    page.button(key="factor_compute").click().run()
+    compute_button(page).click().run()
     runs = page.session_state["factor_runs"]
     if runs.future is not None:
         runs.future.result(timeout=5)
         page.run()
     return page
+
+
+def test_compute_button_belongs_to_selected_factor(monkeypatch, tmp_path):
+    page = open_factors(monkeypatch, tmp_path)
+    choose_factor(page, "sma")
+    sma_button_id = compute_button(page).id
+    choose_factor(page, "price_momentum")
+    assert compute_button(page).id != sma_button_id
+    assert not page.session_state["factor_attempts"]
 
 
 def shown_reading(page):
@@ -53,6 +68,122 @@ def load_teaching(page):
 def select_teaching(page, factor_id):
     choose_factor(page, factor_id)
     return load_teaching(page)
+
+
+@pytest.mark.parametrize("transition", ["enter", "exit"])
+def test_example_transition_with_pending_window_edit(monkeypatch, tmp_path, transition):
+    """点击示例按钮时，窗口失焦提交可以与按钮进入同一次重绘。"""
+    page = open_factors(monkeypatch, tmp_path)
+    window = "factor_param_up_amount_share_window"
+    enter = "factor_load_teaching"
+    exit_example = "factor_example_exit_up_amount_share"
+    if transition == "enter":
+        page.number_input(key=window).set_value(10)
+        page.button(key=enter).click().run()
+        assert not page.exception
+        assert page.number_input(key=window).value == 60
+        page.button(key=exit_example).click().run()
+    else:
+        page.number_input(key=window).set_value(10).run()
+        page.button(key=enter).click().run()
+        page.number_input(key=window).set_value(3)
+        page.button(key=exit_example).click().run()
+    assert not page.exception
+    assert page.number_input(key=window).value == 10
+    assert not page.session_state["factor_attempts"]
+
+
+@pytest.mark.parametrize("raw", ["{", "[]"])
+def test_invalid_advanced_input_keeps_the_editor_available(monkeypatch, tmp_path, raw):
+    page = open_factors(monkeypatch, tmp_path)
+    raw_key = "factor_parameters_up_amount_share_默认"
+    window = "factor_param_up_amount_share_window"
+    page.text_area(key=raw_key).set_value(raw)
+    page.number_input(key=window).set_value(10).run()
+    assert not page.exception
+    assert page.text_area(key=raw_key).value == raw
+    assert compute_button(page).disabled
+    page.text_area(key=raw_key).set_value('{"window": 12}').run()
+    page.number_input(key=window).set_value(10).run()
+    assert json.loads(page.text_area(key=raw_key).value)["window"] == 10
+    assert not page.session_state["factor_attempts"]
+
+
+@pytest.mark.parametrize(("components", "field"), [
+    ([], "components"),
+    ({"unknown_factor": {"weight": 1}}, "components.unknown_factor"),
+    ({"price_momentum": 3}, "components.price_momentum"),
+    ({"price_momentum": {"parameters": []}}, "components.price_momentum.parameters"),
+])
+def test_invalid_component_structure_is_reported_without_a_page_error(monkeypatch, tmp_path, components, field):
+    page = open_factors(monkeypatch, tmp_path)
+    choose_factor(page, "weighted_factor_score")
+    raw_key = "factor_parameters_weighted_factor_score_默认"
+    raw = json.dumps({"components": components})
+    page.text_area(key=raw_key).set_value(raw).run()
+    assert not page.exception
+    assert any(field in item.value for item in page.error)
+    assert json.loads(page.text_area(key=raw_key).value) == json.loads(raw)
+    assert compute_button(page).disabled
+    assert not page.session_state["factor_attempts"]
+
+
+def test_removed_component_ignores_its_pending_widget_edit(monkeypatch, tmp_path):
+    page = open_factors(monkeypatch, tmp_path)
+    factor_id = "weighted_factor_score"
+    choose_factor(page, factor_id)
+    raw_key = f"factor_parameters_{factor_id}_默认"
+    raw = json.loads(page.text_area(key=raw_key).value)
+    del raw["components"]["price_momentum"]
+    page.text_area(key=raw_key).set_value(json.dumps(raw))
+    page.number_input(key=f"factor_param_{factor_id}_components.price_momentum.weight").set_value(.5).run()
+    assert not page.exception
+    assert json.loads(page.text_area(key=raw_key).value) == raw
+    assert not page.session_state["factor_attempts"]
+
+
+def test_reset_wins_over_a_pending_window_edit(monkeypatch, tmp_path):
+    page = open_factors(monkeypatch, tmp_path)
+    window = "factor_param_up_amount_share_window"
+    page.number_input(key=window).set_value(10)
+    page.button(key="factor_reset_up_amount_share").click().run()
+    assert not page.exception
+    assert page.number_input(key=window).value == 60
+    assert json.loads(page.text_area(key="factor_parameters_up_amount_share_默认").value)["window"] == 60
+    assert not page.session_state["factor_attempts"]
+
+
+@pytest.mark.parametrize("destination", ["sidebar", "evidence", "factor", "zero-search"])
+def test_navigation_keeps_window_edit_from_the_same_rerun(monkeypatch, tmp_path, destination):
+    page = open_factors(monkeypatch, tmp_path)
+    window = "factor_param_up_amount_share_window"
+    # 先建立一个不同的已保存草稿，防止切换时误恢复旧值。
+    page.number_input(key=window).set_value(8).run()
+    if destination == "evidence":
+        load_teaching(page)
+        run_trial(page)
+        assert shown_reading(page) == "40%"
+    page.number_input(key=window).set_value(10)
+    if destination == "sidebar":
+        page.sidebar.radio(key="page_nav").set_value("任务列表").run()
+        page.sidebar.radio(key="page_nav").set_value("因子库").run()
+    elif destination == "evidence":
+        page.button(key="factor_evidence_row_0").click().run()
+        page.button(key="factor_return_to_draft").click().run()
+    elif destination == "factor":
+        page.button(key="factor_catalog_choice_price_momentum").click().run()
+        page.button(key="factor_catalog_choice_up_amount_share").click().run()
+    else:
+        page.text_input(key="factor_search").set_value("no-matching-factor-zzz").run()
+        page.text_input(key="factor_search").set_value("").run()
+    assert not page.exception
+    assert page.number_input(key=window).value == 10
+    assert len(page.session_state["factor_attempts"]) == int(destination == "evidence")
+    if destination == "evidence":
+        attempt, = page.session_state["factor_attempts"].values()
+        assert attempt.trial.request.parameters["window"] == 60
+        page.button(key="factor_example_exit_up_amount_share").click().run()
+        assert page.number_input(key=window).value == 8
 
 
 def choose_factor(page, factor_id):
@@ -578,7 +709,7 @@ def test_typed_roles_and_invalid_draft(monkeypatch, tmp_path):
     parameters["components"]["price_momentum"]["parameters"] = {"skip": True}
     page.text_area(key=key).set_value(json.dumps(parameters)).run()
     assert any("components.price_momentum.parameters.skip" in err.value for err in page.error)
-    assert not [button for button in page.button if button.key == "factor_compute" and not button.disabled]
+    assert not [button for button in page.button if button.label in ("计算因子", "复算示例") and not button.disabled]
     # 配对示例：两腿与顺序取随包声明，没有可编辑的身份框；越界换序由校验入口拒绝。
     select_teaching(page, "pair_hedge_beta")
     pair = _example_trial("pair_hedge_beta")
@@ -615,15 +746,15 @@ def test_attempt_view_is_bound_to_trial(monkeypatch, tmp_path):
     page = open_factors(monkeypatch, tmp_path)
     page.text_input(key="factor_search").set_value("price_momentum").run()
     load_teaching(page)
-    page.button(key="factor_compute").click().run()
+    compute_button(page).click().run()
     try:
         assert started.wait(3)
         runs = page.session_state["factor_runs"]
         first_id = runs.active_id
-        assert page.button(key="factor_compute").disabled
+        assert compute_button(page).disabled
         assert any("进行中" in item.value for item in page.info)
         page.number_input(key="factor_param_price_momentum_skip").set_value(0).run()
-        assert page.button(key="factor_compute").disabled and calls == [1]
+        assert compute_button(page).disabled and calls == [1]
         assert any("待复算" in item.value for item in page.caption)
         assert any("待计算" in item.value for item in page.caption)
     finally:
@@ -767,7 +898,7 @@ def test_benchmark_role_binds_confirmed_local_object(monkeypatch, tmp_path, subj
     page.text_input(key="factor_imported_benchmark_relative_strength").set_value(benchmark).run()
     if not submittable:
         assert "基准未找到可核对的对象" in " ".join(item.value for item in page.caption)
-        assert page.button(key="factor_compute").disabled
+        assert compute_button(page).disabled
         assert not page.session_state["factor_attempts"]
         return
     assert page.text_input(key="factor_imported_benchmark_relative_strength").value == expected
@@ -857,6 +988,7 @@ def test_momentum_attempt_shows_price_anchors(monkeypatch, tmp_path):
     (first_prices,) = tables
     assert first_prices == [("起点", "2024-01-29", "10"), ("终点", "2024-01-30", "12")]
     assert "12 ÷ 10 − 1 = 20% · 取价单位 待证" in [item.value for item in page.caption]
+    assert any("价格在本次取价区间上涨 20%" in item.value for item in page.markdown)
 
     attempts_before = tuple(page.session_state["factor_attempts"])
     page.number_input(key="factor_param_price_momentum_skip").set_value(0).run()
@@ -870,6 +1002,7 @@ def test_momentum_attempt_shows_price_anchors(monkeypatch, tmp_path):
     history.set_value(first_id).run()
     assert price_anchors(page) == [first_prices]
     assert "12 ÷ 10 − 1 = 20% · 取价单位 待证" in [item.value for item in page.caption]
+    assert any("价格在本次取价区间上涨 20%" in item.value for item in page.markdown)
     history.set_value(None).run()
     # 返回当前草稿仍是跳期 0；显式复算才按 1 月 30、31 日 12、30 元得 +150%。
     assert page.number_input(key="factor_param_price_momentum_skip").value == 0
@@ -880,6 +1013,7 @@ def test_momentum_attempt_shows_price_anchors(monkeypatch, tmp_path):
     (second_prices,) = price_anchors(page)
     assert second_prices == [("起点", "2024-01-30", "12"), ("终点", "2024-01-31", "30")]
     assert "30 ÷ 12 − 1 = 150% · 取价单位 待证" in [item.value for item in page.caption]
+    assert any("价格在本次取价区间上涨 150%" in item.value for item in page.markdown)
     assert len(page.session_state["factor_attempts"]) == 2
 
 
@@ -918,12 +1052,65 @@ def test_attempt_view_distinguishes_zero_gaps_and_series(monkeypatch, tmp_path):
     assert page.dataframe[0].value.iloc[0]["读数"] == 0.0
     summary = page.get_by_key("factor_result_summary")
     assert any("真实零" in item.proto.body for item in summary.get("html"))
+    assert any("每成交 100 元，有 0 元" in item.value for item in summary.markdown)
     document["tables"]["daily_bars"] = [dict(bar, amount_cny=0) for bar in original["tables"]["daily_bars"]]
     run_trial(page)
     assert page.dataframe[0].value.iloc[0]["field"] == "amount_cny"
+    summary = page.get_by_key("factor_result_summary")
+    reason = page.dataframe[0].value.iloc[0]["reason"]
+    assert any("本次没有读数" in item.value for item in summary.markdown)
+    assert any("成交额" in item.value and reason in item.value for item in summary.caption)
+    assert not any("每成交 100 元" in item.value for item in summary.markdown)
     select_teaching(page, "pair_extreme_spread")
     run_trial(page)
     assert any({"date", "z"}.issubset(table.value.columns) for table in page.dataframe)
+
+
+def test_trend_signal_explains_the_actual_comparison(monkeypatch, tmp_path):
+    page = open_factors(monkeypatch, tmp_path)
+    select_teaching(page, "sma_filter")
+    run_trial(page)
+    summary = page.get_by_key("factor_result_summary")
+    assert shown_reading(page) == "通过（1）"
+    assert any("本次可比收盘价 12 高于 3 日均线 10" in item.value for item in summary.markdown)
+    assert page.dataframe[0].value.iloc[0]["读数"] == 1
+
+
+def test_momentum_rank_explains_the_comparison_sample(monkeypatch, tmp_path):
+    page = open_factors(monkeypatch, tmp_path)
+    select_teaching(page, "momentum_rank")
+    run_trial(page)
+    summary = page.get_by_key("factor_result_summary")
+    assert any("分位" in item.value and "同分" in item.value for item in summary.markdown)
+    assert any("本次有 3 个对象参与比较" in item.value for item in summary.caption)
+    assert page.dataframe[0].value["读数"].tolist() == [25, 25, 100]
+    assert page.dataframe[0].value["单位"].tolist() == ["分位（0–100）"] * 3
+
+
+def test_every_catalog_factor_has_its_own_reading_explanation():
+    from hetu_quant.factors.catalog import list_factors
+    from hetu_quant.ui.factor_summaries import FACTOR_EXPLANATIONS
+
+    assert set(FACTOR_EXPLANATIONS) == {factor.factor_id for factor in list_factors()}
+    assert len(set(FACTOR_EXPLANATIONS.values())) == len(FACTOR_EXPLANATIONS)
+    assert all(measure.strip() and reading.strip() for measure, reading in FACTOR_EXPLANATIONS.values())
+
+
+@pytest.mark.parametrize(
+    ("factor_id", "expected", "description"),
+    [
+        ("buyback_plan", "已通过", "状态"),
+        ("limit_streak_distribution", "连续涨停 2 天，1 家", "收盘"),
+        ("index_rebalance_change", "1.5 个百分点", "权重增加"),
+    ],
+)
+def test_category_and_distribution_are_readable(monkeypatch, tmp_path, factor_id, expected, description):
+    page = open_factors(monkeypatch, tmp_path)
+    select_teaching(page, factor_id)
+    run_trial(page)
+    assert shown_reading(page) == expected
+    summary = page.get_by_key("factor_result_summary")
+    assert any("怎么读" in item.value and description in item.value for item in summary.markdown)
 
 
 def test_navigation_and_polling_have_no_research_side_effects(monkeypatch, tmp_path):
@@ -999,7 +1186,7 @@ def test_filtered_catalog_restores_page_and_edits(monkeypatch, tmp_path):
     page.selectbox(key="factor_category").set_value(other).run()
     assert any("没有匹配的计算项" in item.value for item in page.info)
     assert "找到 0 个因子" in _page_captions(page)
-    assert not [button for button in page.button if button.key == "factor_compute"]
+    assert not [button for button in page.button if button.label in ("计算因子", "复算示例")]
     assert not [widget for widget in page.text_input if widget.key == "factor_subjects_price_momentum"]
     assert page.button(key="factor_clear_filters").label == "清除筛选"
     page.button(key="factor_clear_filters").click().run()
@@ -1018,7 +1205,7 @@ def test_filtered_catalog_restores_page_and_edits(monkeypatch, tmp_path):
     assert page.session_state["factor_id"] == "rolling_return_correlation"
     page.text_input(key="factor_search").set_value("动量").run()
     assert any("当前因子已被筛选条件排除" in item.value for item in page.info)
-    assert not [button for button in page.button if button.key == "factor_compute"]
+    assert not [button for button in page.button if button.label in ("计算因子", "复算示例")]
     page.button(key="factor_catalog_choice_price_momentum").click().run()
     assert page.session_state["factor_id"] == "price_momentum"
     assert not page.session_state["factor_attempts"]
@@ -1034,7 +1221,7 @@ def test_filtered_catalog_restores_page_and_edits(monkeypatch, tmp_path):
     page.number_input(key="factor_param_rolling_return_correlation_window").set_value(4).run()
     page.text_input(key="factor_search").set_value("无匹配因子").run()
     assert any("没有匹配的计算项" in item.value for item in page.info)
-    assert not [button for button in page.button if button.key == "factor_compute"]
+    assert not [button for button in page.button if button.label in ("计算因子", "复算示例")]
     assert not [widget for widget in page.number_input
                 if widget.key == "factor_param_rolling_return_correlation_window"]
     assert not [widget for widget in page.selectbox
@@ -1079,12 +1266,12 @@ def test_example_context_and_original_bytes(monkeypatch, tmp_path):
     monkeypatch.setattr(factor_page.st, "download_button", capture)
 
     page = open_factors(monkeypatch, tmp_path)
-    assert page.selectbox(key="factor_source_up_amount_share").options == ["请选择来源"]
+    assert page.selectbox(key="factor_source_up_amount_share").options == ["自动选择适用版本"]
     assert page.text_input(key="factor_subjects_up_amount_share").value == ""
     assert page.date_input(key="factor_date_up_amount_share").value is None
     assert page.button(key="factor_open_data_page").label == "去数据页"
-    assert page.button(key="factor_load_teaching").label == "查看计算示例"
-    assert page.button(key="factor_compute").disabled and not page.session_state["factor_attempts"]
+    assert page.button(key="factor_load_teaching").label == "用合成数据演示公式"
+    assert compute_button(page).disabled and not page.session_state["factor_attempts"]
     assert not page.dataframe
     monkeypatch.setenv("HETU_DATA_ROOT", str(store.root))
     page.run()
@@ -1114,7 +1301,7 @@ def test_example_context_and_original_bytes(monkeypatch, tmp_path):
     downloaded_bytes = payloads[-1] if payloads else None
     rejected_attempt_delta = len(page.session_state["factor_attempts"]) - 1
     assert payloads and downloaded_bytes == original_bytes
-    assert page.button(key="factor_example_exit_up_amount_share").label == "退出示例"
+    assert page.button(key="factor_example_exit_up_amount_share").label == "返回本地数据试算"
     # 示例载入不覆盖研究草稿：表单切到随包示例的原始输入，且不提供对象与来源编辑。
     assert any("离线合成示例" in item.value for item in page.caption)
     assert not [widget for widget in page.text_input if widget.key == "factor_subjects_up_amount_share"]
@@ -1143,7 +1330,7 @@ def test_example_context_and_original_bytes(monkeypatch, tmp_path):
     page.button(key="factor_example_exit_up_amount_share").click().run()
     assert not page.exception
     assert not [button for button in page.button if button.key == "factor_example_exit_up_amount_share"]
-    assert page.button(key="factor_load_teaching").label == "查看计算示例"
+    assert page.button(key="factor_load_teaching").label == "用合成数据演示公式"
     assert page.selectbox(key="factor_source_up_amount_share").value == ref.snapshot_id
     assert page.text_input(key="factor_subjects_up_amount_share").value == "A.SH"
     assert page.date_input(key="factor_date_up_amount_share").value == date(2024, 3, 29)
@@ -1187,14 +1374,18 @@ def test_local_up_amount_result_explains_window(monkeypatch, tmp_path):
     assert "观察日 2024-04-01" in context
     assert "实际数据日 2024-01-08 至 2024-04-01" in context
     assert "单位 比例" in context
-    assert "业务含义" in context
+    explanation = " ".join(item.value for item in summary.markdown)
+    assert "这 60 个交易日内，每成交 100 元，有 40 元发生在收盘上涨的日子" in explanation
+    assert "平盘日计入总成交额" in explanation
+    assert "净买入" in explanation
     composition = page.get_by_key("factor_result_composition")
     reading = " ".join(item.value for item in composition.caption)
     assert "2024-01-09 至 2024-04-01" in reading
     assert "60 个交易日" in reading
     assert "上涨日成交额 4 亿元" in reading
     assert "全部成交额 10 亿元" in reading
-    assert "4 亿元 ÷ 10 亿元 = 40%" in reading
+    assert "400,000,000 元 ÷ 1,000,000,000 元 ≈ 40%" in reading
+    assert "2024-01-08 的可比收盘价 100" in reading
     assert any(button.label == "查看本次计算依据" for button in page.button)
 
     # 计算依据：01-08 的前一收盘只用于第一次涨跌比较，不计入 60 个成交额交易日。
@@ -1232,7 +1423,7 @@ def test_example_button_restores_research_draft(monkeypatch, tmp_path):
     research, = page.session_state["factor_attempts"].values()
 
     load_teaching(page)
-    assert page.button(key="factor_example_exit_up_amount_share").label == "退出示例"
+    assert page.button(key="factor_example_exit_up_amount_share").label == "返回本地数据试算"
     assert any("离线合成示例" in item.value for item in page.caption)
     assert page.number_input(key="factor_param_up_amount_share_window").value == 60
 
@@ -1319,13 +1510,13 @@ def test_pair_bring_in_keeps_confirmed_identity(monkeypatch, tmp_path):
     assert page.text_input(key="factor_role_pair_hedge_beta_0").value == "A.SH"
     captions = _page_captions(page)
     assert "A.SH" in captions and "未找到可核对的对象" not in captions
-    assert page.button(key="factor_compute").disabled
+    assert compute_button(page).disabled
     assert not page.session_state["factor_attempts"]
     # 缺腿在本地单腿草稿核对：明确缺第二腿，第一腿保留，不能提交，尝试数不变。
     local_gap = " ".join(item.value for item in page.error)
     local_first_leg = page.text_input(key="factor_role_pair_hedge_beta_0").value
     local_second_leg = page.text_input(key="factor_role_pair_hedge_beta_1").value
-    local_can_submit = not page.button(key="factor_compute").disabled
+    local_can_submit = not compute_button(page).disabled
     local_attempt_delta = len(page.session_state["factor_attempts"])
     assert "第二腿" in local_gap and local_first_leg == "A.SH" and not local_can_submit
     assert local_second_leg == "" and local_attempt_delta == 0
@@ -1407,7 +1598,7 @@ def test_daily_ref_trial_keeps_amount_window_and_evidence(monkeypatch, tmp_path)
     for window, expected in ((60, 22250), (252, 12650)):
         parameters = page.text_area(key="factor_parameters_traded_amount_默认")
         parameters.set_value(json.dumps({"mode": "mean", "window": window})).run()
-        assert not page.button(key="factor_compute").disabled
+        assert not compute_button(page).disabled
         run_trial(page)
         assert not page.exception
         attempt = list(page.session_state["factor_attempts"].values())[-1]
@@ -1487,7 +1678,7 @@ def test_daily_ref_momentum_uses_declared_native_quotes(monkeypatch, tmp_path):
     page.date_input(key="factor_date_price_momentum").set_value(date(2024, 1, 31))
     parameters = page.text_area(key="factor_parameters_price_momentum_默认")
     parameters.set_value(json.dumps({"window": 1, "skip": 0})).run()
-    assert not page.button(key="factor_compute").disabled
+    assert not compute_button(page).disabled
     run_trial(page)
     assert not page.exception
     assert any("12 ÷ 10 − 1 = 20%" in item.value for item in page.caption)
@@ -1553,6 +1744,326 @@ def _two_day_amount_store(path: Path):
         calendar("2024-01-30"), calendar("2024-01-31"), quote("2024-01-30", 100), quote("2024-01-31", 200),
     ])
     return store
+
+
+@pytest.mark.parametrize("factor_id", ["up_amount_share", "sma", "price_momentum", "max_drawdown"])
+def test_archive_replay_keeps_observation_day_and_later_cutoff_in_frozen_request(tmp_path, factor_id):
+    from factor_cases import WORKBENCH_CODE, _workbench_local_store
+    from hetu_quant.factors import FactorRequest, close_cutoff
+    from hetu_quant.factors.catalog import get_factor
+    from hetu_quant.factors.workbench import build_trial
+
+    _, _, _, source = _workbench_local_store(tmp_path / "sources")
+    day = date(2024, 1, 25)
+    cutoff = close_cutoff(date(2024, 1, 29))
+    query = FactorRequest(factor_id, (WORKBENCH_CODE,), day, cutoff, {}, archive_replay=True)
+    trial = build_trial(source, query)
+    assert trial.request.archive_replay
+    assert (trial.source, trial.request.trade_date, trial.request.cutoff) == (source, day, cutoff)
+    assert trial.request.parameters == get_factor(factor_id).defaults
+    with pytest.raises(ValueError, match="观察日收盘"):
+        build_trial(source, replace(query, cutoff=close_cutoff(date(2024, 1, 24))))
+
+
+def test_archive_replay_toggle_starts_with_the_displayed_value(monkeypatch, tmp_path):
+    from factor_cases import _workbench_local_store
+
+    _, _, _, source = _workbench_local_store(tmp_path / "sources")
+    source_choices = factor_page._source_choices
+
+    def choices(store):
+        local, labels, published, _ = source_choices(store)
+        return local, labels, published, {source.library_id} & local.keys()
+
+    monkeypatch.setattr(factor_page, "_source_choices", choices)
+    page = open_factors(monkeypatch, tmp_path)
+    monkeypatch.setenv("HETU_DATA_ROOT", str(source.root))
+    for factor_id in ("sma", "absolute_momentum", "grid_linear_level"):
+        choose_factor(page, factor_id)
+        toggle, = page.toggle
+        assert toggle.value is True and toggle.proto.default is True
+
+    toggle.set_value(False).run()
+    choose_factor(page, "sma")
+    assert page.toggle[0].value is True
+    choose_factor(page, "grid_linear_level")
+    assert not page.toggle[0].value
+    assert not page.session_state["factor_attempts"]
+
+
+def test_archive_auto_day_uses_authorized_rows_and_preserves_manual_choice(monkeypatch, tmp_path):
+    from hetu_data import library
+
+    from factor_cases import WORKBENCH_CODE, WORKBENCH_NAME, _workbench_local_store, _workbench_products
+    from hetu_quant.factors import archive_inputs
+    from test_factor_workbench_review import _calendar_source, _library
+
+    store, alpha, _, _ = _workbench_local_store(tmp_path / "sources")
+    friday = date(2024, 1, 26)
+    other, ref = _calendar_source(tmp_path / "other", "other_markets", str(friday))
+    config = other.root / "data-products.json"
+    data = json.loads(config.read_text())
+    data["products"]["other_markets"]["markets"] = ["SH", "BJ"]
+    config.write_text(json.dumps(data))
+    source = _library(store, (store, alpha), (other, ref))
+    monkeypatch.setattr(library, "_RANGE_INDEX_MIN", 1)
+    monkeypatch.setattr(archive_inputs, "_IDENTITY_INDEX_MIN", 1)
+    page = open_factors(monkeypatch, tmp_path)
+    monkeypatch.setenv("HETU_DATA_ROOT", str(store.root))
+    choose_factor(page, "traded_amount")
+    page.selectbox(key="factor_source_traded_amount").set_value(source.library_id).run()
+    page.toggle(key="factor_archive_toggle_traded_amount").set_value(True).run()
+    identity, = (store.root / "snapshots" / alpha.snapshot_id / "tables/securities").glob("*.parquet")
+    identity_reads = []
+    reads = []
+    opened = Path.open
+
+    def watch(path, *args, **kwargs):
+        if path.name == "manifest.json":
+            reads.append(path)
+        if path == identity:
+            identity_reads.append(path)
+        return opened(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", watch)
+    page.text_input(key="factor_subjects_traded_amount").set_value(WORKBENCH_NAME).run()
+    # The next session contains a different stock and an unlicensed row for this one.
+    assert page.date_input(key="factor_date_traded_amount").value == friday
+    assert not compute_button(page).disabled
+    assert list((tmp_path / "research/member-index").glob("*.ranges"))
+    assert identity_reads
+    identity_reads.clear()
+    reads.clear()
+    thursday = date(2024, 1, 25)
+    page.date_input(key="factor_date_traded_amount").set_value(thursday).run()
+    assert not identity_reads
+    page.text_input(key="factor_subjects_traded_amount").set_value(WORKBENCH_CODE).run()
+    assert page.date_input(key="factor_date_traded_amount").value == thursday
+    page.text_input(key="factor_subjects_traded_amount").set_value(WORKBENCH_NAME).run()
+    identity_reads.clear()
+    page.button(key="factor_latest_date_traded_amount").click().run()
+    assert page.date_input(key="factor_date_traded_amount").value == friday
+    assert not page.session_state["factor_attempts"]
+    run_trial(page)
+    attempt, = page.session_state["factor_attempts"].values()
+    assert (attempt.trial.source, attempt.trial.trade_date, attempt.trial.archive_replay) == (source, friday, True)
+    assert shown_reading(page) == "1,000,000 人民币元"
+    assert not page.exception and not reads, reads
+    assert not identity_reads
+    print("自动与手选", attempt.trial.trade_date, shown_reading(page),
+          "重读清单", len(reads), "重读身份表", len(identity_reads))
+
+    # Without in-memory matches, the on-disk index only narrows the candidate files.
+    terms, = (tmp_path / "research/member-index").glob("*.terms")
+    directory = terms.read_bytes()
+    assert WORKBENCH_CODE.encode() not in directory and WORKBENCH_NAME.encode() not in directory
+    archive_inputs._identity_matches.cache_clear()
+    page.text_input(key="factor_subjects_traded_amount").set_value("不存在的证券").run()
+    assert not page.exception and compute_button(page).disabled
+    assert not identity_reads
+    page.text_input(key="factor_subjects_traded_amount").set_value(WORKBENCH_NAME).run()
+    assert not page.exception and not compute_button(page).disabled
+    assert identity_reads
+
+    # A damaged directory falls back to the verified identity table.
+    terms.write_bytes(directory[:8])
+    identity_reads.clear()
+    archive_inputs._identity_matches.cache_clear()
+    page.run()
+    assert not page.exception and not compute_button(page).disabled
+    assert identity_reads
+    assert any(f"{WORKBENCH_NAME} · {WORKBENCH_CODE}" in caption.value for caption in page.caption)
+
+    # An equal-length replacement with its mtime restored must not reuse verified matches.
+    original = identity.read_bytes()
+    stat = identity.stat()
+    identity.write_bytes(b"!" + original[1:])
+    os.utime(identity, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    page.run()
+    assert not page.exception and compute_button(page).disabled
+    assert any("无法核对该版本的对象登记" in caption.value for caption in page.caption)
+    identity.write_bytes(original)
+    page.run()
+    assert not page.exception and not compute_button(page).disabled
+
+    config = store.root / "data-products.json"
+    data = json.loads(config.read_text())
+    data["products"]["wb_names"] = _workbench_products(masked_names=True)["wb_names"]
+    config.write_text(json.dumps(data))
+    page.run()
+    assert not page.exception and compute_button(page).disabled
+    assert any("未找到可核对的对象" in caption.value for caption in page.caption)
+    page.text_input(key="factor_subjects_traded_amount").set_value(WORKBENCH_CODE).run()
+    assert not compute_button(page).disabled
+    assert any(f"名称受限 · {WORKBENCH_CODE}" in caption.value for caption in page.caption)
+    assert len(page.session_state["factor_attempts"]) == 1
+
+
+@pytest.mark.parametrize("archive_replay", [False, True])
+@pytest.mark.parametrize("closure", ["weekend", "weekday"], ids=["weekend", "confirmed-holiday"])
+def test_workbench_closed_day_uses_preceding_proven_session(monkeypatch, tmp_path, archive_replay, closure):
+    import factor_cases
+    from factor_cases import WORKBENCH_CODE, _workbench_library, _workbench_local_store
+
+    requested, effective = date(2024, 1, 27), date(2024, 1, 26)
+    if closure == "weekday":
+        requested, effective = date(2024, 1, 26), date(2024, 1, 25)
+        monkeypatch.setattr(factor_cases, "WORKBENCH_CALENDAR", tuple(
+            (day, flag and day != requested.isoformat()) for day, flag in factor_cases.WORKBENCH_CALENDAR
+        ))
+
+    store, alpha, _, _ = _workbench_local_store(tmp_path / "sources")
+    source = _workbench_library(store, alpha)
+    page = open_factors(monkeypatch, tmp_path)
+    monkeypatch.setenv("HETU_DATA_ROOT", str(store.root))
+    choose_factor(page, "traded_amount")
+    page.selectbox(key="factor_source_traded_amount").set_value(source.library_id).run()
+    page.toggle(key="factor_archive_toggle_traded_amount").set_value(archive_replay).run()
+    page.text_input(key="factor_subjects_traded_amount").set_value(WORKBENCH_CODE)
+    page.date_input(key="factor_date_traded_amount").set_value(requested).run()
+    assert not page.session_state["factor_attempts"]
+    run_trial(page)
+    attempt, = page.session_state["factor_attempts"].values()
+    assert attempt.trial.trade_date == requested and attempt.trial.source == source
+    assert attempt.result.trade_date == effective
+    assert attempt.result.rows[0]["value"] == 1_000_000
+    assert f"请求日 {requested} · 实际计算日 {effective}" in _page_captions(page)
+    assert f"请求日 {effective}" not in _page_captions(page)
+    page.button(key="factor_evidence_row_0").click().run()
+    assert not page.exception
+    assert any(str(effective) in item.value and '"inputs"' in item.value for item in page.json)
+    header = _page_captions(page)
+    assert f"请求日 {requested} · 实际计算日 {effective}" in header
+    assert f"请求日 {effective}" not in header and "LibraryRef(" not in header
+    assert "（北京时间）" in header and source.library_id in header
+    page.button(key="factor_return_to_draft").click().run()
+    assert page.date_input(key="factor_date_traded_amount").value == requested
+    assert len(page.session_state["factor_attempts"]) == 1
+
+
+def test_factor_setup_leaves_fact_reads_until_an_object_is_entered(monkeypatch, tmp_path):
+    """有已发布库和快照时，初次进页及先手选条件均只需要枚举来源。"""
+    from factor_cases import WORKBENCH_CODE, WORKBENCH_FRIDAY, usability_late_monday_case
+
+    source = usability_late_monday_case(tmp_path / "sources")
+    monkeypatch.setenv("HETU_DATA_ROOT", str(source.root))
+    monkeypatch.setenv("HETU_QUANT_ROOT", str(tmp_path / "research"))
+    manifests = []
+    read_text = Path.read_text
+
+    def record(path, *args, **kwargs):
+        if path.name == "manifest.json" and path.is_relative_to(source.root):
+            manifests.append(path)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", record)
+    page = AppTest.from_file(str(Path(app.__file__)), default_timeout=15).run()
+    page.sidebar.radio(key="page_nav").set_value("因子库").run()
+    assert not page.exception
+    assert not manifests, manifests
+    snapshot_time = datetime.strptime(source.snapshot_id.split("-")[1], "%Y%m%dT%H%M%S")
+    source_options = page.selectbox(key="factor_source_up_amount_share").options
+    assert any(f"{snapshot_time:%Y-%m-%d %H:%M:%S} · 独立快照" in option for option in source_options)
+    assert all(source.snapshot_id not in option and "尾号" not in option for option in source_options)
+    assert page.date_input(key="factor_date_up_amount_share").value is None
+    assert compute_button(page).disabled
+
+    choose_factor(page, "price_momentum")
+    page.selectbox(key="factor_source_price_momentum").set_value(source.snapshot_id).run()
+    friday = date.fromisoformat(WORKBENCH_FRIDAY)
+    page.date_input(key="factor_date_price_momentum").set_value(friday).run()
+    assert not page.exception
+    assert not manifests, manifests
+    assert page.date_input(key="factor_date_price_momentum").value == friday
+    assert compute_button(page).disabled
+
+    page.text_input(key="factor_subjects_price_momentum").set_value(WORKBENCH_CODE).run()
+    assert not page.exception
+    assert manifests
+    assert page.date_input(key="factor_date_price_momentum").value == friday
+    assert not compute_button(page).disabled
+    assert not page.session_state["factor_attempts"]
+
+
+@pytest.mark.parametrize("manual", [True, False])
+def test_large_library_access_check_keeps_form_available_and_explains_denial(monkeypatch, tmp_path, manual):
+    from factor_cases import WORKBENCH_CODE, _workbench_local_store
+
+    store, _, member, library = _workbench_local_store(tmp_path / "sources")
+    config_path = store.root / "data-products.json"
+    granted_config = config_path.read_text()
+    config = json.loads(granted_config)
+    for product in config["products"].values():
+        product["permission"]["allowed_uses"] = ["daily_archive"]
+    config_path.write_text(json.dumps(config))
+
+    page = open_factors(monkeypatch, tmp_path)
+    monkeypatch.setenv("HETU_DATA_ROOT", str(store.root))
+    monkeypatch.setattr(factor_page, "_BACKGROUND_LIBRARY_BYTES", 0, raising=False)
+    manifest = store.root / "libraries" / library.library_id / "manifest.json"
+    member_manifest = store.root / "snapshots" / member.snapshot_id / "manifest.json"
+    read_text, started, release = Path.read_text, Event(), Event()
+    reads = []
+
+    def record(path, *args, **kwargs):
+        if path == manifest:
+            reads.append(path)
+        if path == member_manifest and current_thread().name.startswith("hetu-source"):
+            started.set()
+            assert release.wait(timeout=10)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", record)
+    choose_factor(page, "sma")
+    source_key = "factor_source_sma"
+    if manual:
+        page.selectbox(key=source_key).set_value(library.library_id).run()
+    requested = date(2024, 1, 25)
+    page.date_input(key="factor_date_sma").set_value(requested).run()
+    try:
+        page.text_input(key="factor_subjects_sma").set_value(WORKBENCH_CODE).run()
+        assert not page.exception
+        assert any("正在查找本次试算可用的数据" in item.value for item in page.info)
+        assert started.wait(timeout=3)
+        assert page.number_input(key="factor_param_sma_window").value == 3
+        assert compute_button(page).disabled
+    finally:
+        release.set()
+    page.session_state["factor_source_access"][1].result(timeout=5)
+    page.run()
+    assert not page.exception
+    assert not reads, reads
+    detail = page.get_by_key("factor_result_idle")
+    assert any("本次试算" in item.value and "数据" in item.value for item in detail.get("warning"))
+    if not manual:
+        assert any("已检查 3 个本地版本" in item.value for item in detail.get("warning"))
+    assert not any("待计算核对" in item.value for item in page.caption)
+    assert not any("输入证券后自动查找" in item.value for item in page.caption)
+    assert page.selectbox(key=source_key).value == (library.library_id if manual else "请选择来源")
+    assert page.date_input(key="factor_date_sma").value == requested
+    assert page.button(key="factor_latest_date_sma").disabled
+    assert not page.session_state["factor_attempts"]
+
+    config_path.write_text(granted_config)
+    if not manual:
+        page.selectbox(key=source_key).set_value(library.library_id).run()
+        page.session_state["factor_source_access"][1].result(timeout=5)
+        page.run()
+        assert not compute_button(page).disabled
+        return
+    page.button(key="factor_refresh_source_access").click().run()
+    page.session_state["factor_source_access"][1].result(timeout=5)
+    page.run()
+    assert not page.exception
+    assert page.selectbox(key=source_key).value == library.library_id
+    assert page.date_input(key="factor_date_sma").value == date(2024, 1, 25)
+    assert not compute_button(page).disabled
+    assert not page.session_state["factor_attempts"]
+    page.number_input(key="factor_param_sma_window").set_value(1).run()
+    run_trial(page)
+    attempt, = page.session_state["factor_attempts"].values()
+    assert attempt.trial.source == library
+    assert attempt.result.rows[0]["value"] == 10
 
 
 def test_auto_day_combines_each_candidate_with_manual_time(monkeypatch, tmp_path):
@@ -1635,7 +2146,7 @@ def test_daily_day_stays_manual(monkeypatch, tmp_path):
     page.date_input(key="factor_date_traded_amount").set_value(None).run()
     assert not page.exception
     assert any("待手选" in item.value for item in page.caption)
-    assert page.button(key="factor_compute").disabled
+    assert compute_button(page).disabled
     assert not page.session_state["factor_attempts"]
 
 
@@ -1747,7 +2258,7 @@ def test_daily_click_uses_displayed_release(monkeypatch, tmp_path):
     assert failed.state == "failed" and failed.trial.source.sequence == 2
 
     page = prepare(open_factors(monkeypatch, tmp_path))
-    visible = " ".join(item.value for item in page.caption if "本次请求" in item.value)
+    visible = next(item.value for item in page.caption if "固定数据序号" in item.value)
     shown_sequence = int(re.search(r"序号 (\d+)", visible).group(1))
     assert shown_sequence == 2
     # 点击前追加同一 31 日、同一时点的 900 元冲突资料；中间不调用页面重绘。
@@ -1830,10 +2341,10 @@ def test_daily_click_stops_when_confirmed_release_is_unusable(monkeypatch, tmp_p
         }}])
     page.run()
     attempts_before = len(page.session_state["factor_attempts"])
-    button = page.button(key="factor_compute")
+    button = compute_button(page)
     if not button.disabled:
         button.click().run()
-    shown = " ".join(item.value for item in page.caption if "本次请求" in item.value)
+    shown = next(item.value for item in page.caption if "固定数据序号" in item.value)
     print("失权后的页面", shown, [item.value for item in page.warning])
     assert len(page.session_state["factor_attempts"]) == attempts_before
     assert int(re.search(r"序号 (\d+)", shown).group(1)) == 2
@@ -1864,7 +2375,7 @@ def test_daily_same_sequence_in_different_roots_is_distinguishable(monkeypatch, 
         page.selectbox(key="factor_source_traded_amount").set_value("按日数据").run()
         page.text_input(key="factor_subjects_traded_amount").set_value("A.SH").run()
         page.date_input(key="factor_date_traded_amount").set_value(date(2024, 1, 31)).run()
-        return " ".join(item.value for item in page.caption if "本次请求" in item.value)
+        return next(item.value for item in page.caption if "固定数据序号" in item.value)
 
     shown, other_shown = shown_source(tmp_path), shown_source(tmp_path / "other")
     print("两个数据根的来源标注", shown, other_shown)
@@ -1950,17 +2461,17 @@ def test_example_subjects_and_missing_clock(monkeypatch, tmp_path):
     # 空库首次打开：无对象、无日期、不能计算，可去数据页或查看计算示例。
     assert page.text_input(key="factor_subjects_up_amount_share").value == ""
     assert page.date_input(key="factor_date_up_amount_share").value is None
-    assert page.button(key="factor_compute").disabled
+    assert compute_button(page).disabled
     assert page.button(key="factor_open_data_page").label == "去数据页"
-    assert page.button(key="factor_load_teaching").label == "查看计算示例"
+    assert page.button(key="factor_load_teaching").label == "用合成数据演示公式"
     assert not page.session_state["factor_attempts"] and not page.exception
 
     page.button(key="factor_load_teaching").click().run()
     assert not page.exception
     captions = " ".join(item.value for item in page.caption)
     assert "离线合成示例" in captions
-    assert page.button(key="factor_compute").label == "复算示例"
-    assert page.button(key="factor_example_exit_up_amount_share").label == "退出示例"
+    assert compute_button(page).label == "复算示例"
+    assert page.button(key="factor_example_exit_up_amount_share").label == "返回本地数据试算"
     # 示例内没有真实名称检索、本地选源、本地最新日期动作，也没有可编辑的对象与身份框。
     assert not [widget for widget in page.text_input if widget.key == "factor_subjects_up_amount_share"]
     assert not [widget for widget in page.selectbox if widget.key == "factor_source_up_amount_share"]
@@ -1976,16 +2487,16 @@ def test_example_subjects_and_missing_clock(monkeypatch, tmp_path):
     assert not page.exception and incomplete_attempt_delta == 0
     assert page.number_input(key="factor_param_up_amount_share_window").value == 5
     assert not [item for item in page.caption if "预计取价" in item.value]
-    assert page.button(key="factor_compute").disabled
+    assert compute_button(page).disabled
     assert any("补齐" in item.value for item in page.error)
     page.date_input(key="factor_date_up_amount_share").set_value(date(2024, 4, 1)).run()
-    assert not page.exception and not page.button(key="factor_compute").disabled
+    assert not page.exception and not compute_button(page).disabled
     page.time_input(key="factor_cutoff_up_amount_share").set_value(None).run()
     assert not page.exception
     assert len(page.session_state["factor_attempts"]) == attempts_before
     assert page.number_input(key="factor_param_up_amount_share_window").value == 5
     assert not [item for item in page.caption if "预计取价" in item.value]
-    assert page.button(key="factor_compute").disabled
+    assert compute_button(page).disabled
     # 截止缺失时也能直接退出示例，回到空的本地草稿且不新增尝试。
     page.button(key="factor_example_exit_up_amount_share").click().run()
     assert not page.exception
@@ -2002,7 +2513,7 @@ def test_example_subjects_and_missing_clock(monkeypatch, tmp_path):
     assert not page.exception
     assert not [item for item in page.caption if "预计取价" in item.value]
     assert len(page.session_state["factor_attempts"]) == attempts_before_momentum
-    assert page.button(key="factor_compute").disabled
+    assert compute_button(page).disabled
     page.date_input(key="factor_date_price_momentum").set_value(date(2024, 1, 31)).run()
     assert any("预计取价" in item.value for item in page.caption)
 

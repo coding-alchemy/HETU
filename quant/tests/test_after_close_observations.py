@@ -532,6 +532,91 @@ def test_after_close_click_reconfirms_nature_before_publish(tmp_path, monkeypatc
           f"生成 {generated}，修订 {revision}，原发布 {original.result_id} 字节一致，固定序号 {fixed.sequence}。")
 
 
+@pytest.mark.parametrize("changed", ["publication", "through", "empty_through", "source_root", "daily_sequence"])
+def test_after_close_evaluation_reconfirms_changed_input(tmp_path, monkeypatch, no_after_close_ranking, changed):
+    import shutil
+
+    from hetu_data.daily_read import pin_daily
+    from hetu_data.daily_store import initialize_daily, publish_batch
+    from streamlit.testing.v1 import AppTest
+
+    from hetu_quant.after_close import list_after_close_evidence, read_after_close_evidence
+    from test_web_workflow import APP_PATH
+
+    through = date(2024, 2, 1)
+    store, fixed = make_after_close_source(tmp_path / "data")
+    root = tmp_path / "research"
+    shown = generate_after_close(store, fixed, trade_date=JAN, output_root=root)
+    selected = shown
+    if changed == "publication":
+        selected = generate_after_close(store, fixed, trade_date=JAN, output_root=root)
+        assert selected.result_id != shown.result_id
+    source_root = store.root
+    if changed == "source_root":
+        source_root = tmp_path / "active-source"
+        source_root.symlink_to(store.root, target_is_directory=True)
+    elif changed == "daily_sequence":
+        source_root = tmp_path / "daily-source"
+        source_root.mkdir()
+        (source_root / "data-products.json").write_text(json.dumps(store.config), encoding="utf-8")
+        store = DataStore(source_root)
+        initialize_daily(store)
+        fixed = pin_daily(store)
+    monkeypatch.setenv("HETU_QUANT_ROOT", str(root))
+    monkeypatch.setenv("HETU_DATA_ROOT", str(source_root))
+    page = AppTest.from_file(str(APP_PATH), default_timeout=60).run()
+    page.sidebar.radio(key="page_nav").set_value("结果与导出").run()
+    page.selectbox(key="result_select").set_value(shown.result_id)
+    page.date_input(key="after_close_evaluation_through").set_value(through).run()
+
+    if changed == "publication":
+        page.selectbox(key="result_select").set_value(selected.result_id)
+    elif changed == "through":
+        through = date(2024, 2, 2)
+        page.date_input(key="after_close_evaluation_through").set_value(through)
+    elif changed == "empty_through":
+        page.date_input(key="after_close_evaluation_through").set_value(None)
+    elif changed == "source_root":
+        other_root = tmp_path / "other-source"
+        shutil.copytree(store.root, other_root)
+        source_root.unlink()
+        source_root.symlink_to(other_root, target_is_directory=True)
+    else:
+        publish_batch(store, operation_id="evaluation-new-day", originals=(), coverage=(), records=[{
+            "table": "daily_bars", "source": "synthetic", "values": {
+                "product_id": "test_bt_daily", "code": "VOL_01", "date": "2024-02-02", "close_raw": 10,
+                "available_at": "2024-02-02T15:00:00+08:00",
+            },
+        }])
+        newer = pin_daily(store)
+        assert newer.sequence > fixed.sequence
+        fixed = newer
+        page.run()
+        page.button(key="after_close_followup_daily_switch").click()
+
+    page.button(key="after_close_evaluate").click().run()
+    assert not page.exception
+    for result_id in {shown.result_id, selected.result_id}:
+        assert not list_after_close_evidence(root, result_id)
+    assert not list((root / "after-close-evaluations").glob("*/evaluation.json"))
+    assert any("评价未发布" in error.value and "重新" in error.value for error in page.error)
+
+    page.run()
+    assert not list((root / "after-close-evaluations").glob("*/evaluation.json"))
+    if changed == "empty_through":
+        assert page.button(key="after_close_evaluate").proto.disabled
+        page.date_input(key="after_close_evaluation_through").set_value(through).run()
+    page.button(key="after_close_evaluate").click().run()
+    assert not page.exception and not page.error
+    link, = list_after_close_evidence(root, selected.result_id)
+    published = read_after_close_evidence(root, link)
+    assert (published["publication_id"], published["through"]) == (selected.result_id, str(through))
+    source_id = f"daily-{fixed.root_id}-{fixed.sequence}" if changed == "daily_sequence" else fixed.snapshot_id
+    assert (published["source"]["root"], published["source"]["id"]) == (str(source_root.resolve()), source_id)
+    assert {row["status"] for row in published["horizons"]} == {"pending"}
+    assert len(list((root / "after-close-evaluations").glob("*/evaluation.json"))) == 1
+
+
 def test_after_close_rejects_nature_change_during_generation(tmp_path, monkeypatch, no_after_close_ranking):
     import hetu_quant.after_close as close_module
 

@@ -197,6 +197,7 @@ def _authorized_range(request, product_id: str) -> str:
 
 def _page_data(root: Path, store: DataStore) -> None:
     from hetu_data.daily_store import daily_state
+    from hetu_data.library import library_read_scope
     from hetu_data.ui.data_page import render_daily_inputs
 
     from hetu_quant.ui.factor_navigation import render_factor_data
@@ -205,20 +206,28 @@ def _page_data(root: Path, store: DataStore) -> None:
     has_daily = daily_state(store) is not None
     # 只有显式查看依据的本次跳转或证据页内重绘占用定位；普通侧栏进入照常查询。
     if st.session_state.get("factor_evidence_location") and st.session_state.get("factor_evidence_view"):
-        render_factor_data(store)
+        with library_read_scope(index_dir=_data_root() / "member-index"):
+            render_factor_data(store)
         return
     show = st.radio("查看", ["档案与维护", "因子输入"], horizontal=True, key="factor_data_mode")
     if show == "因子输入":
+        location = st.session_state.pop("factor_browser_location", None)
         if has_daily and st.radio(
             "发布类型", ["按日数据", "库或快照"], horizontal=True, key="factor_data_input_kind",
         ) == "按日数据":
-            render_daily_inputs(store)
+            render_daily_inputs(store, location=location)
         else:
-            render_factor_data(store)
+            with library_read_scope(index_dir=_data_root() / "member-index"):
+                render_factor_data(store, browser_location=location)
         return
     libraries = browsable_libraries(store)
-    archives = [sid for sid, manifest in store._published_manifests()
-                if any(e["table"] == "daily_bars" for e in manifest.get("table_files", []))]
+    unreadable_snapshots: list[tuple[str, Exception]] = []
+    archives = store.list_snapshot_ids(
+        daily_only=True,
+        on_unreadable=lambda sid, error: unreadable_snapshots.append((sid, error)),
+    )
+    for sid, error in unreadable_snapshots:
+        st.warning(f"快照 {sid} 清单损坏或不可读（{error}），已跳过；其余有效快照仍可使用。")
     choices = (["库发布"] if libraries or has_daily else []) + (["档案快照"] if archives else [])
     if st.session_state.get("library_suggested") and libraries:
         st.session_state["archive_query_kind"] = "库发布"
@@ -226,7 +235,8 @@ def _page_data(root: Path, store: DataStore) -> None:
         kind = st.radio("查询来源", choices, key="archive_query_kind", horizontal=True)
         with st.container(border=True, key="platform_panel_archive"):
             if kind == "库发布":
-                render_library(store, compact=True, libraries=libraries)
+                with library_read_scope(index_dir=_data_root() / "member-index"):
+                    render_library(store, compact=True, libraries=libraries)
             else:
                 selected = st.selectbox("档案快照", archives, key="archive_snapshot")
                 try:
@@ -274,27 +284,36 @@ def _page_data(root: Path, store: DataStore) -> None:
         else:
             st.markdown("- 尚无成功更新记录")
         st.subheader("已发布快照（原始来源 / 公开时点 / 取得时点 / 业务时点 / 本次更新失败）")
-        snap_rows = []
-        readable: dict[tuple[str, str], bool] = {}
-        for snapshot_id, manifest in store._published_manifests():
-            failures = {
-                item.get("product_id"): item.get("error", "")
-                for item in manifest.get("failures", [])
-            }
-            mode = str(manifest.get("mode", "free"))
-            request = manifest.get("request")
-            for item in manifest.get("items", []):
-                row = _snapshot_source_row(snapshot_id, item, failures)
-                scope = (mode, row["产品"])
-                if scope not in readable:
-                    readable[scope] = _readable_item(store, mode, item)
-                if not readable[scope]:
-                    row = _restricted_row(row)
-                elif row["查询范围"] == "不适用":
-                    row["查询范围"] = _authorized_range(request, row["产品"]) or "不适用"
-                snap_rows.append(row)
-        if snap_rows:
-            st.dataframe(pd.DataFrame(snap_rows), hide_index=True, key="snapshot_table")
+        all_snapshot_ids = store.list_snapshot_ids(on_unreadable=lambda sid, error: None)
+        load_snapshot_details = len(all_snapshot_ids) <= 32 or st.session_state.get("show_all_snapshot_details", False)
+        if not load_snapshot_details:
+            st.caption(f"共 {len(all_snapshot_ids):,} 个有效已发布快照。为避免首次进页全量解析清单，按需展开详情。")
+            if st.button("展开全部快照详情", key="expand_snapshot_table"):
+                st.session_state["show_all_snapshot_details"] = True
+                load_snapshot_details = True
+        if load_snapshot_details:
+            snapshots = store._published_manifests(labels_only=True, on_unreadable=lambda sid, error: None)
+            snap_rows = []
+            readable: dict[tuple[str, str], bool] = {}
+            for snapshot_id, manifest in snapshots:
+                failures = {
+                    item.get("product_id"): item.get("error", "")
+                    for item in manifest.get("failures", [])
+                }
+                mode = str(manifest.get("mode", "free"))
+                request = manifest.get("request")
+                for item in manifest.get("items", []):
+                    row = _snapshot_source_row(snapshot_id, item, failures)
+                    scope = (mode, row["产品"])
+                    if scope not in readable:
+                        readable[scope] = _readable_item(store, mode, item)
+                    if not readable[scope]:
+                        row = _restricted_row(row)
+                    elif row["查询范围"] == "不适用":
+                        row["查询范围"] = _authorized_range(request, row["产品"]) or "不适用"
+                    snap_rows.append(row)
+            if snap_rows:
+                st.dataframe(pd.DataFrame(snap_rows), hide_index=True, key="snapshot_table")
         st.caption(
             "原始来源以快照 manifest 声明为准；“本地导入”不算原始来源，"
             "付费文件不得改标免费。"
@@ -538,7 +557,7 @@ def _ranking_definition_changes(before: dict, after: dict, prefix: str = "") -> 
     return changes
 
 
-def _page_research(root: Path, store: DataStore, *, ranking_click=None) -> None:
+def _page_research(root: Path, store: DataStore, *, ranking_click=None, data_click=None) -> None:
     st.header("研究提交")
     experiments = ExperimentStore(root)
     kind = st.radio(
@@ -553,7 +572,13 @@ def _page_research(root: Path, store: DataStore, *, ranking_click=None) -> None:
     if kind == "排名研究":
         from hetu_quant.daily_research import local_research_inputs
 
-        snapshots = local_research_inputs(store, selected=st.session_state.get("research_snapshot"))
+        unreadable: list[tuple[str, Exception]] = []
+        snapshots = local_research_inputs(
+            store, selected=st.session_state.get("research_snapshot"),
+            on_unreadable=lambda sid, error: unreadable.append((sid, error)),
+        )
+        for sid, error in unreadable:
+            st.warning(f"快照 {sid} 清单损坏或不可读（{error}），已跳过；其余有效快照仍可选择。")
         if not snapshots:
             st.session_state.pop("research_qualification", None)
             if ranking_click is not None:
@@ -755,14 +780,24 @@ def _page_research(root: Path, store: DataStore, *, ranking_click=None) -> None:
                 purpose=purpose,
                 mode="free",
             )
-        except ValueError as error:
-            st.error(f"请求无效：{error}")
+        except (TypeError, ValueError) as error:
+            if data_click is not None:
+                _mark_submission_failed("data", f"请求无效，本次未提交。{error}")
+                _research_receipt("data")
+            else:
+                st.error(f"请求无效：{error}")
             return
         st.caption(f"免费数据请求 · {start} 至 {end} · {purpose}")
         with st.expander("冻结定义（提交后不可修改）"):
             st.json(data_request_to_dict(definition))
-        if st.button("提交数据请求", key="submit_data_job", type="primary"):
-            _submit(experiments, "data", definition, show_feedback=False)
+        displayed = (experiments.root.resolve(), definition)
+        st.button("提交数据请求", key="submit_data_job", type="primary",
+                  on_click=bind_click, args=("submit_data_job", displayed))
+        if data_click is not None:
+            if data_click != displayed:
+                _mark_submission_failed("data", "点击前的数据请求已变化，本次未提交。请核对冻结定义后重新点击。")
+            else:
+                _submit(experiments, "data", definition, show_feedback=False)
         _research_receipt("data")
 
 
@@ -1002,7 +1037,7 @@ def _card_markdown(row: pd.Series) -> str:
     )
 
 
-def _page_results(root: Path) -> None:
+def _page_results(root: Path, *, export_click=None) -> None:
     st.header("结果与导出")
     experiments = ExperimentStore(root)
     result_ids = experiments.list_results()
@@ -1079,20 +1114,23 @@ def _page_results(root: Path) -> None:
                     ))
             st.json(details, expanded=1)
     if manifest.get("kind") == "after_close":
+        from hetu_data.library import library_read_scope
+
         from hetu_quant.ui.after_close_page import render_after_close_result
 
-        try:
-            render_after_close_result(ref)
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            st.session_state.pop("export_payload", None)
-            st.error(f"发布 {result_id} 的盘后明细读取失败：{error}。可重新选择或刷新。")
-            return
-        try:
-            require_after_close_download(ref)
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            _render_export(ref, limitation=str(error))
-        else:
-            _render_export(ref, deferred=True)
+        with library_read_scope(index_dir=_data_root() / "member-index"):
+            try:
+                display = render_after_close_result(ref)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                st.session_state.pop("export_payload", None)
+                st.error(f"发布 {result_id} 的盘后明细读取失败：{error}。可重新选择或刷新。")
+                return
+            try:
+                require_after_close_download(ref, display=display)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                _render_export(ref, limitation=str(error))
+            else:
+                _render_export(ref, deferred=True, clicked=export_click)
         return
     if ref.status == "limited":
         st.warning("研究受限（limited）：席位或口径不足，缺口如实列出，不冒充正常完成")
@@ -1246,17 +1284,24 @@ def _page_results(root: Path) -> None:
                     if len(diff):
                         st.dataframe(diff.round(4), hide_index=True, key=f"diff::{kind}")
     blocked = set(issues).intersection(manifest.get("tables") or ())
-    _render_export(ref, limitation=f"已发布表待证：{'、'.join(sorted(blocked))}" if blocked else None)
+    _render_export(
+        ref, clicked=export_click,
+        limitation=f"已发布表待证：{'、'.join(sorted(blocked))}" if blocked else None,
+    )
 
 
-def _render_export(ref, *, deferred=False, limitation: str | None = None) -> None:
+def _render_export(ref, *, deferred=False, limitation: str | None = None, clicked=None) -> None:
     result_id = ref.result_id
     st.caption(f"交付范围：当前发布 {result_id} 的获准内容。")
     if limitation:
         st.session_state.pop("export_payload", None)
         st.warning(f"发布 {result_id} 暂不可导出。{limitation}。")
         return
-    if st.button("生成 ZIP", key="export_result"):
+    displayed = (ref.root.resolve(), result_id, deferred)
+    st.button("生成 ZIP", key="export_result", on_click=bind_click, args=("export_result", displayed))
+    if clicked is not None and clicked != displayed:
+        st.warning("所选发布已变化，本次未生成 ZIP。请核对当前发布后重新点击。")
+    if clicked == displayed:
         st.session_state.pop("export_payload", None)
         try:
             zip_path = export_result(ref, Path(tempfile.mkdtemp(prefix="hetu-export-")))
@@ -1264,14 +1309,14 @@ def _render_export(ref, *, deferred=False, limitation: str | None = None) -> Non
         except Exception as error:  # noqa: BLE001
             st.error(f"发布 {result_id} 导出失败：{type(error).__name__}: {error}")
         else:
-            st.session_state["export_payload"] = (result_id, payload, zip_path.name)
+            st.session_state["export_payload"] = (result_id, payload, zip_path.name, displayed)
             st.success(f"已生成 {zip_path.name}")
     cached = st.session_state.get("export_payload")
-    if cached and (len(cached) != 3 or cached[0] != result_id):
+    if cached and (len(cached) != 4 or cached[3] != displayed):
         st.session_state.pop("export_payload")
         cached = None
     if cached:
-        _, payload, name = cached
+        _, payload, name, _ = cached
         st.download_button(
             "下载 ZIP",
             data=(lambda: deferred_result_download(ref)) if deferred else payload,
@@ -1284,6 +1329,8 @@ def _render_export(ref, *, deferred=False, limitation: str | None = None) -> Non
 def main() -> None:
     st.set_page_config(page_title="HETU 量化研究平台（一期）")
     ranking_click = take_click("submit_job")
+    data_click = take_click("submit_data_job")
+    export_click = take_click("export_result")
     if not st.get_option("client.disableDataExport"):
         # Send the updated client policy before rendering any data on the first run.
         st.set_option("client.disableDataExport", True)
@@ -1298,10 +1345,12 @@ def main() -> None:
     page = st.sidebar.radio("页面", _PAGES, key="page_nav", width="stretch", label_visibility="collapsed")
     if page != "回测":
         take_click("bt_submit_job")
+        take_click("bt_export_zip")
     if page != "研究提交":
         take_click("after_close_generate")
     if page != "结果与导出":
         take_click("after_close_revise")
+        take_click("after_close_evaluate")
     with st.sidebar.container(key="platform_help"):
         with st.expander("使用说明"):
             sidebar_data_root = Path(os.environ.get("HETU_DATA_ROOT") or root).expanduser().resolve()
@@ -1319,6 +1368,14 @@ def main() -> None:
     prior = st.session_state.get("previous_main_page")
     from hetu_quant.ui.factor_navigation import clear_evidence_location
 
+    if prior == "因子库" and page != "因子库":
+        from hetu_quant.ui.factor_page import save_factor_draft
+
+        save_factor_draft()
+    if prior == "回测" and page != "回测":
+        from hetu_quant.ui.backtest_page import save_backtest_drafts
+
+        save_backtest_drafts()
     if page == "数据":
         if not next_page and prior != "数据":
             # 普通侧栏进入数据页：不沿用上次的证据定位。
@@ -1337,7 +1394,7 @@ def main() -> None:
             _page_data(data_root, _make_store(data_root))
         elif page == "研究提交":
             try:
-                _page_research(root, _make_store(root), ranking_click=ranking_click)
+                _page_research(root, _make_store(root), ranking_click=ranking_click, data_click=data_click)
             finally:
                 take_click("after_close_generate")
         elif page == "策略目录":
@@ -1359,6 +1416,7 @@ def main() -> None:
                 render_backtest_page(root, backtest_store)
             finally:
                 take_click("bt_submit_job")
+                take_click("bt_export_zip")
         elif page == "因子库":
             from hetu_quant.ui.factor_page import render_factor_page
 
@@ -1367,9 +1425,11 @@ def main() -> None:
                 render_factor_page(_make_store(data_root), root)
         else:
             try:
-                _page_results(root)
+                _page_results(root, export_click=export_click)
             finally:
                 take_click("after_close_revise")
+                if take_click("after_close_evaluate") is not None:
+                    st.warning("评价未发布。请打开有效的盘后发布，重新核对评价输入并点击。")
 
 
 if __name__ == "__main__":

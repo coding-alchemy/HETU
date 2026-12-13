@@ -5,9 +5,9 @@ from math import floor, log
 
 import numpy as np
 
-from .core import by_subject, number, output, positive, quotation, require, window
+from .core import by_subject, number, output, positive, quotation, require, stock_share_amount, window
 from .prices import sma_filter
-from .series import daily, prices, returns
+from .series import comparable_bar_prices, daily, prices, returns
 
 
 def _grid(facts, request, geometric):
@@ -22,7 +22,7 @@ def _grid(facts, request, geometric):
 
     def calculate(code):
         row = daily(facts, request, code, 1)[0]
-        close = positive(number(row, "close_raw"), "close_raw")
+        close = positive(stock_share_amount(row, "close_raw"), "close_raw")
         position = floor(log(close / base) / log(1 + step)) if geometric else floor((close - base) / step)
         return output(
             code,
@@ -51,10 +51,12 @@ def grid_geometric_level(facts, request):
 def atr(facts, request, code):
     count = window(request)
     bars = daily(facts, request, code, count + 1, continuous=True)
-    previous = prices(bars)[:-1]
+    scaled, _ = comparable_bar_prices(
+        bars, {"high": slice(1, None), "low": slice(1, None), "close": slice(None, -1)}, to_yuan=True,
+    )
     observations = []
-    for row, pre in zip(bars[1:], previous, strict=True):
-        high, low = number(row, "high"), number(row, "low")
+    for high, low, pre in zip(scaled["high"], scaled["low"], scaled["close"], strict=True):
+        high, low, pre = float(high), float(low), float(pre)
         require(high >= low, "high/low", "最高价不得低于最低价")
         observations.append(float(max(high - low, abs(high - pre), abs(low - pre))))
     return sum(observations) / count, observations, bars

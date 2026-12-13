@@ -7,17 +7,29 @@ from math import isfinite
 
 import pandas as pd
 import streamlit as st
+from hetu_data.store import SnapshotTamperedError
 
 from hetu_quant.factors.catalog import get_factor
 from hetu_quant.factors.core import CN, MissingFact, quotation
 from hetu_quant.factors.series import comparable_close_field
 from hetu_quant.factors.workbench_inputs import visible_evidence
+from hetu_quant.factors.workbench_selection import input_field_label
 from hetu_quant.ui.factor_navigation import open_factor_evidence
+from hetu_quant.ui.factor_summaries import FACTOR_EXPLANATIONS
 
 _DATA_STATES = {"available": "可算", "partial": "部分可算", "unavailable": "缺证"}
 
 
 _RATIO_UNITS = {"比例", "年化比例", "月度比例"}
+_PERCENTILE_FACTORS = {
+    "momentum_rank", "market_amount_percentile", "market_turnover_percentile",
+    "sector_valuation_percentile", "sector_turnover_percentile", "etf_dual_momentum",
+}
+_SIGNAL_READINGS = {
+    "sma_filter": {0: "未通过", 1: "通过"},
+    "sma_cross": {-1: "向下交叉", 0: "无交叉", 1: "向上交叉"},
+    "donchian_breakout": {-1: "向下突破", 0: "未突破", 1: "向上突破"},
+}
 
 
 _BUSINESS_GROUP_ORDER = ("行情", "市值", "股本", "公开", "实施／生效", "报告期", "判断财年")
@@ -325,14 +337,42 @@ def _state_label(result, single):
     return label
 
 
-def _render_context(result, single, meaning=None):
+def _display_unit(factor_id, row):
+    if factor_id in _PERCENTILE_FACTORS:
+        return "分位（0–100）"
+    if factor_id == "index_rebalance_change":
+        return "类别" if isinstance(row["value"], str) else "百分点"
+    return str(row.get("unit") or "待证")
+
+
+def _display_reading(factor_id, row):
+    value, unit = row["value"], row["unit"]
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return "是" if value else "否"
+    if isinstance(value, dict):
+        if not value:
+            return "可核对样本中无收盘涨停"
+        return " · ".join(f"连续涨停 {days} 天，{value[days]} 家" for days in sorted(value, key=int))
+    if signal := _SIGNAL_READINGS.get(factor_id, {}).get(value):
+        return f"{signal}（{value:g}）"
+    if unit in _RATIO_UNITS:
+        sign = "+" if factor_id == "price_momentum" and value > 0 else ""
+        return f"{sign}{value * 100:.8g}%"
+    if factor_id == "index_rebalance_change":
+        return f"{value * 100:.8g} 个百分点"
+    return f"{value:,.8g} {_display_unit(factor_id, row)}"
+
+
+def _render_context(result, single):
     rows = [single] if single is not None else list(result.get("rows") or ())
     if not rows:
         return
     definition = get_factor(result["factor_id"]) if result.get("factor_id") else None
     fields = definition.fields if definition is not None else {}
     subjects = [str(row.get("subject")) for row in rows]
-    units = {str(row.get("unit") or "待证") for row in rows}
+    units = {_display_unit(result.get("factor_id"), row) for row in rows}
     unit = "、".join(sorted(units)) if units else "待证"
     prefix = ""
     if single is None:
@@ -362,8 +402,70 @@ def _render_context(result, single, meaning=None):
             if missing:
                 suffix = f"（{'、'.join(dict.fromkeys(missing))}）" if len(rows) > 1 else ""
                 st.caption(f"{_BUSINESS_GROUP_LABELS[group]} 待证{suffix}")
-    if meaning:
-        st.caption(f"业务含义：{meaning}")
+
+
+def _reading_explanation(result, single):
+    factor_id = result.get("factor_id")
+    _, meaning = FACTOR_EXPLANATIONS.get(factor_id, ("", ""))
+    if single is None:
+        return meaning
+    value = single["value"]
+    if factor_id == "up_amount_share" and (observations := single["components"].get("observations")):
+        percentage = value * 100
+        amount = f"{percentage:.4g}"
+        share = "约有" if percentage != float(amount) else "有"
+        return (
+            f"这 {len(observations)} 个交易日内，每成交 100 元，{share} {amount} 元发生在收盘上涨的日子。"
+            "平盘日计入总成交额。日线成交额只能说明成交分布，无法据此判断净买入。"
+        )
+    if factor_id == "price_momentum":
+        if value == 0:
+            return "本次取价区间的起点和终点价格相同。"
+        direction = "上涨" if value > 0 else "下跌"
+        return f"价格在本次取价区间{direction} {abs(value) * 100:.8g}%。"
+    if factor_id == "sma_filter":
+        close, mean = (single["components"].get(key) for key in ("close", "mean"))
+        if all(type(price) in (int, float) and isfinite(price) for price in (close, mean)):
+            direction = "高于" if value == 1 else "未高于"
+            window = result["parameters"]["window"]
+            return f"本次可比收盘价 {close:.8g} {direction} {window} 日均线 {mean:.8g}。"
+    if factor_id == "earnings_yield":
+        return f"按本次采用的报告口径，每 100 元总市值对应 {value * 100:.8g} 元扣非净利润。"
+    return meaning
+
+
+def _render_reading_context(result):
+    rows, factor_id = result["rows"], result.get("factor_id")
+    if factor_id == "momentum_rank":
+        components = rows[0]["components"]
+        if type(count := components.get("denominator")) is int:
+            scope = "按所选完整原池比较。" if components.get("scope") == "完整原池" else "只比较本次可核对的对象。"
+            st.caption(f"本次有 {count} 个对象参与比较。{scope}")
+    elif factor_id == "etf_dual_momentum" and len(rows) == 1:
+        if type(passed := rows[0]["components"].get("passed")) is bool:
+            st.caption(f"本次趋势条件{'通过' if passed else '未通过'}。")
+
+
+def _render_gap_overview(gaps, has_readings):
+    if not gaps:
+        return
+    st.markdown("**部分对象或资料缺证**" if has_readings else "**本次没有读数**")
+    notices = {}
+    for gap in gaps:
+        subject, period, field = (gap.get(key) for key in ("subject", "period", "field"))
+        if isinstance(subject, (tuple, list)):
+            subject = "、".join(map(str, subject))
+        if isinstance(period, (tuple, list)):
+            period = " 至 ".join(dict.fromkeys(map(str, period[:1] + period[-1:])))
+        key = field.rsplit(".", 1)[-1] if isinstance(field, str) else None
+        label = input_field_label(key)
+        reason = gap.get("reason") or "当前资料不足。"
+        context = (subject, period, label if label != key else None, reason)
+        notices[" · ".join(str(part) for part in context if part)] = None
+    for notice in list(notices)[:2]:
+        st.caption(notice)
+    if len(notices) > 2:
+        st.caption(f"其余 {len(notices) - 2} 项见下方缺口明细。")
 
 
 def _amount_label(value):
@@ -399,12 +501,15 @@ def _render_composition(result, single, suffix):
         )
         st.caption(f"上涨日成交额 {up}（{numerator:,.0f} 元）")
         st.caption(f"全部成交额 {total}（{denominator:,.0f} 元）")
-        st.caption(f"{up} ÷ {total} = {single['value'] * 100:.8g}%")
+        upper = f"{numerator:,.2f}".removesuffix(".00")
+        lower = f"{denominator:,.2f}".removesuffix(".00")
+        st.caption(f"{upper} 元 ÷ {lower} 元 ≈ {single['value'] * 100:.8g}%")
         previous = observations[0].get("previous_close")
-        if isinstance(previous, (int, float)):
+        inputs = single.get("inputs") or ()
+        if inputs and (prior_day := inputs[0].get("date")) and isinstance(previous, (int, float)):
             st.caption(
-                f"{observations[0].get('date')} 的前一收盘 {previous:,.0f} 仅用于第一次涨跌比较，"
-                f"不计入 {len(observations)} 个成交额交易日。"
+                f"{prior_day} 的可比收盘价 {previous:.10g} 仅作首个涨跌比较的基准，"
+                f"成交额统计从 {observations[0].get('date')} 开始。"
             )
 
 
@@ -422,19 +527,13 @@ def _render_evidence_actions(result, single, attempt_id, suffix, key_suffix, par
             _input_button(single, attempt_id, key_suffix, primary=True, part=part)
 
 
-def _render_summary(result, single, attempt_id, suffix, meaning=None):
+def _render_summary(result, single, suffix):
     status = _state_label(result, single)
     with st.container(key=f"factor_result_summary{suffix}"):
         if single is None:
             st.subheader(f"选定输入状态 · {status}")
         else:
-            value = single["value"]
-            ratio = single["unit"] in _RATIO_UNITS
-            if ratio:
-                sign = "+" if result.get("factor_id") == "price_momentum" and value > 0 else ""
-                reading = f"{sign}{value * 100:.8g}%"
-            else:
-                reading = f"{value:,.8g} {single['unit']}"
+            reading = _display_reading(result.get("factor_id"), single)
             st.html(f"""
                 <div class="factor-result-header"><strong>试算结果</strong>
                   <span class="factor-result-status">{status}</span>
@@ -444,31 +543,52 @@ def _render_summary(result, single, attempt_id, suffix, meaning=None):
                   <span class="factor-result-subject">对象 {escape(str(single['subject']))}</span>
                 </div>
             """)
-        _render_context(result, single, meaning)
+        if result.get("rows"):
+            if reading_explanation := _reading_explanation(result, single):
+                st.markdown(f"**怎么读**　{reading_explanation}")
+            _render_reading_context(result)
+        if requested := result.get("requested_trade_date"):
+            st.caption(
+                f"请求日 {requested} · 实际计算日 {result['trade_date']} · 已向前采用最近有据的交易日"
+            )
+        _render_gap_overview(result.get("gaps") or (), bool(result.get("rows")))
+        _render_context(result, single)
         source = result["source"]
         momentum = result.get("factor_id") == "price_momentum"
-        if single is not None and momentum:
+        if source.get("archive_replay"):
+            cutoff = result["cutoff"].astimezone(CN)
+            st.caption(
+                f"本地档案复算 · 观察日 {result['trade_date']} · 信息截止 {cutoff:%Y-%m-%d %H:%M:%S}（北京时间）"
+            )
+        elif single is not None and momentum:
             name = "教学样例" if source["nature"] == "离线合成教学" else f"{source['nature']} · {source['id']}"
             cutoff = result["cutoff"].astimezone(CN)
             st.caption(f"{name} · 观察日 {result['trade_date']} · 截止 {cutoff:%H:%M}（北京时间）")
         else:
+            request_label = "" if requested else f"请求日 {result['trade_date']}　"
             st.caption(
-                f"请求日 {result['trade_date']}　信息截止 {result['cutoff']}　{source['nature']} · {source['id']}"
+                f"{request_label}信息截止 {result['cutoff']}　{source['nature']} · {source['id']}"
             )
 
 
-def render_result(result, attempt_id=None, *, archive=False, part="current", meaning=None):
+def render_result(result, attempt_id=None, *, archive=False, part="current"):
     # 尝试、当前／归档视图与本期／参考分别区分组件键。
     part_key = "" if part == "current" else f"_{part}"
     key_suffix = (f"_{attempt_id}" if archive else "") + part_key
     suffix = key_suffix if attempt_id else "_receipt"
-    definition = get_factor(result["factor_id"]) if result.get("factor_id") else None
+    factor_id = result.get("factor_id")
+    definition = get_factor(factor_id) if factor_id else None
     single = None
-    if definition and definition.output_shape == "单值" and len(result["rows"]) == 1:
+    if definition and definition.output_shape != "截面" and len(result["rows"]) == 1:
         row = result["rows"][0]
-        if type(row["value"]) in (int, float) and isfinite(row["value"]):
+        value = row["value"]
+        if (
+            (type(value) in (int, float) and isfinite(value))
+            or isinstance(value, (bool, str))
+            or (definition.output_shape == "分布" and isinstance(value, dict))
+        ):
             single = row
-    _render_summary(result, single, attempt_id, suffix, meaning)
+    _render_summary(result, single, suffix)
     if result.get("factor_id") == "price_momentum" and result["rows"]:
         _render_price_anchors(result, suffix)
     _render_composition(result, single, suffix)
@@ -483,6 +603,10 @@ def render_result(result, attempt_id=None, *, archive=False, part="current", mea
             value = row["value"]
             if isinstance(value, bool):
                 value = "是" if value else "否"
+            elif factor_id == "index_rebalance_change" and type(value) in (int, float):
+                value *= 100  # 权重差在主卡和明细统一显示为百分点，原小数仍可在依据中核对。
+            elif factor_id == "limit_streak_distribution" and isinstance(value, dict):
+                value = _display_reading(factor_id, row)
             elif isinstance(value, (dict, list)):
                 value = json.dumps(value, ensure_ascii=False)
             business = _business_dates(row)
@@ -490,8 +614,10 @@ def render_result(result, attempt_id=None, *, archive=False, part="current", mea
             records = {
                 "对象": " / ".join(row["subject"]) if isinstance(row["subject"], tuple) else row["subject"],
                 "读数": value,
-                "单位": row["unit"],
+                "单位": _display_unit(factor_id, row),
             }
+            if factor_id == "etf_dual_momentum" and type(passed := parts.get("passed")) is bool:
+                records["趋势条件"] = "通过" if passed else "未通过"
             for group in _BUSINESS_GROUP_ORDER:
                 if values := business.get(group):
                     records[_BUSINESS_GROUP_LABELS[group]] = _group_text(group, values)
@@ -551,35 +677,43 @@ def render_result(result, attempt_id=None, *, archive=False, part="current", mea
         if attempt_id:
             for gap in result["gaps"]:
                 if (index := gap.get("gap_index")) is not None:
+                    field = (gap.get("field") or "所需资料").rsplit(".", 1)[-1]
+                    label = f"查看缺口 · {input_field_label(field)}"
                     st.button(
-                        f"查看缺口 · {gap['field']}",
+                        label,
                         key=f"factor_evidence_gap_{index}{key_suffix}",
                         on_click=open_factor_evidence,
                         args=(attempt_id,),
                         kwargs={
                             "gap_index": index, "part": part,
                             "trigger": f"factor_evidence_gap_{index}{key_suffix}",
-                            "trigger_text": f"查看缺口 · {gap['field']}",
+                            "trigger_text": label,
                         },
                     )
 
 
-def render_attempt(store, attempt, *, archive=False, meaning=None):
+def render_attempt(store, attempt, *, archive=False):
+    effective = attempt.trial.for_result(attempt.result)
     try:
-        projected = visible_evidence(store, attempt.trial, attempt.result)
-    except (ValueError, OSError, PermissionError):
+        projected = visible_evidence(store, effective, attempt.result)
+    except SnapshotTamperedError:
+        st.warning("本次试算的固定发布与原记录不一致，已暂停展示。请恢复原件后刷新，或更换数据版本。")
+        return
+    except (ValueError, OSError):
         st.warning("当前无法核对这次试算的来源或许可。")
         return
-    render_result(projected, attempt.id, archive=archive, meaning=meaning)
+    if effective.trade_date != attempt.trial.trade_date:
+        projected["requested_trade_date"] = attempt.trial.trade_date
+    render_result(projected, attempt.id, archive=archive)
     if attempt.reference is not None:
         reference_trial, reference_result = attempt.reference
         try:
             projected_reference = visible_evidence(store, reference_trial, reference_result)
-        except (ValueError, OSError, PermissionError):
+        except (ValueError, OSError, SnapshotTamperedError):
             st.warning("当前无法核对最近可算的来源或许可。")
         else:
             st.caption(f"最近可算 · 请求日 {reference_trial.trade_date} · 信息截止 {reference_trial.cutoff}")
-            render_result(projected_reference, attempt.id, archive=archive, part="reference", meaning=meaning)
+            render_result(projected_reference, attempt.id, archive=archive, part="reference")
     elif attempt.reference_note:
         st.caption(attempt.reference_note)
     st.caption(

@@ -2,6 +2,7 @@
 
 import json
 from datetime import date, timedelta
+from pathlib import Path
 
 import pytest
 from hetu_data import DataStore, browse
@@ -28,6 +29,132 @@ def _native_asset(path, table, product, csv, kind):
         root_config=True,
         obtained_at="2024-04-03T15:00:00+08:00",
     ))
+
+
+@pytest.mark.parametrize("archive", [False, True])
+def test_calendar_directory_skips_only_unrelated_members(tmp_path, monkeypatch, archive):
+    from datetime import datetime
+
+    from hetu_data import library
+    from hetu_data.ui.data_page import InputBrowserLocation
+
+    from factor_cases import WORKBENCH_CALENDAR, WORKBENCH_CODE, _workbench_local_store
+
+    store, mixed, _, _ = _workbench_local_store(tmp_path / "history")
+    member = store.root / "snapshots" / mixed.snapshot_id / "manifest.json"
+    # Same six calendar days as the CSV, packaged as a bounded native partition.
+    document = store.load_manifest(mixed)
+    calendar, = [row for row in document["table_files"] if row["table"] == "calendar"]
+    calendar["partition"] = f"range={WORKBENCH_CALENDAR[0][0]}_{WORKBENCH_CALENDAR[-1][0]}"
+    original = json.dumps(document).encode()
+    member.write_bytes(original)
+    current, ref = _native_asset(
+        tmp_path / "current", "calendar", "sessions", "date,is_trading_day\n2024-04-02,False\n", "calendar"
+    )
+    published = _library(store, (store, mixed), (current, ref))
+    library_path = store.root / "libraries" / published.library_id / "manifest.json"
+    monkeypatch.setattr(library, "_MEMBER_INDEX_MIN", len(original))
+    monkeypatch.setattr(library, "_INDEX_BLOCK", 512)
+    page = open_factors(monkeypatch, tmp_path)
+    monkeypatch.setenv("HETU_DATA_ROOT", str(store.root))
+    cutoff = datetime.fromisoformat("2024-04-04T15:00:00+08:00") if archive else None
+    day = date(2024, 4, 2)
+    page.session_state["next_page"] = "数据"
+    page.session_state["factor_data_mode"] = "因子输入"
+    page.session_state["factor_browser_location"] = InputBrowserLocation(
+        published, "calendar", (WORKBENCH_CODE,), (day, day), "SZ", cutoff=cutoff, archive_replay=archive,
+    )
+    opens, library_opens = [], []
+    original_open = Path.open
+
+    def track(path, *args, **kwargs):
+        stream = original_open(path, *args, **kwargs)
+        if path == member and "r" in stream.mode:
+            opens.append(path)
+        if path == library_path and "r" in stream.mode:
+            library_opens.append(path)
+        return stream
+
+    monkeypatch.setattr(Path, "open", track)
+    page.run()
+    assert not page.exception and opens == [member]
+    index, = (tmp_path / "research" / "member-index").glob("*.calendar-index")
+    opens.clear()
+    _query(page)
+    assert not opens and len(library_opens) == 1
+    assert page.selectbox(key="factor_browser_product").options == ["全部", "sessions", "wb_calendar"]
+    data = page.dataframe[0].value
+    assert data["date"].tolist() == [str(day)] and str(data["is_trading_day"].iat[0]) == "False"
+    print("复算", archive, "旧成员读取", len(opens), "实际记录", data.to_dict("records"))
+    parquet = member.parent / calendar["path"]
+    saved = parquet.read_bytes()
+    if not archive:
+        _product_config(store, "wb_calendar", ["date"])
+        _query(page)
+        assert any("wb_calendar" in item.value for item in page.json)
+        assert not opens and page.dataframe[0].value["date"].tolist() == [str(day)]
+        _product_config(store, "wb_calendar", ["date", "is_trading_day", "source_ref", "product_id"])
+        parquet.write_bytes(b"changed")
+        _query(page)
+        assert not opens and not page.dataframe and page.warning
+        print("旧分区校验", [item.value for item in page.warning])
+        parquet.write_bytes(saved)
+    _product_config(current, "sessions", ["date"])
+    _query(page)
+    assert not opens and (not page.dataframe or page.dataframe[0].value["is_trading_day"].isna().all())
+    print("限制状态字段", [item.value.to_dict("records") for item in page.dataframe])
+    _product_config(current, "sessions", ["date", "is_trading_day", "source_ref", "product_id"])
+    index.write_bytes(b"corrupt")
+    _query(page)
+    assert opens == [member] and page.dataframe[0].value["date"].tolist() == [str(day)]
+    # A same-size edit must invalidate the exclusion too, not only positive matches.
+    member.write_bytes(original.replace(b"wb_calendar", b"xx_calendar", 1))
+    _query(page)
+    assert not page.dataframe and (page.error or page.warning)
+    print("成员变动", [item.value for item in (*page.error, *page.warning)])
+    member.write_bytes(original)
+    page.run()
+    assert not page.exception
+    assert page.dataframe[0].value["date"].tolist() == [str(day)]
+    page.selectbox(key="factor_browser_table").set_value("calendar").run()
+    page.selectbox(key="factor_browser_market").set_value("SZ")
+    page.text_input(key="factor_browser_codes").set_value(WORKBENCH_CODE)
+    opens.clear()
+    last = date.fromisoformat(WORKBENCH_CALENDAR[-1][0])
+    page.date_input(key="factor_browser_dates").set_value((last, last))
+    _query(page)
+    assert page.session_state["factor_browser_selection"].archive_replay == archive
+    assert not opens and page.dataframe[0].value["date"].tolist() == [str(last)]
+    assert str(page.dataframe[0].value["is_trading_day"].iat[0]) == "True"
+    print("命中边界", page.dataframe[0].value.to_dict("records"), "大清单读取", len(opens))
+    _product_config(store, "wb_calendar", ["date"])
+    _query(page)
+    assert not opens and not page.exception
+    assert not page.dataframe or page.dataframe[0].value["is_trading_day"].isna().all()
+    _product_config(store, "wb_calendar", ["date", "is_trading_day", "source_ref", "product_id"])
+    directory, = index.parent.glob("*.library-index")
+    directory.write_bytes(b"broken")
+    library_opens.clear()
+    _query(page)
+    assert library_opens == [library_path] and not opens
+    assert page.dataframe[0].value["date"].tolist() == [str(last)]
+    parquet.write_bytes(b"changed")
+    _query(page)
+    assert not page.dataframe and any("成员与原登记不一致" in item.value for item in page.warning)
+    print("日历原件变动", [item.value for item in page.warning])
+    parquet.write_bytes(saved)
+    library_bytes = library_path.read_bytes()
+    library_path.write_bytes(library_bytes.replace(published.library_id.encode(), b"x" * len(published.library_id)))
+    _query(page)
+    assert not page.dataframe and page.error
+    library_path.write_bytes(library_bytes)
+    page.run()
+    assert page.dataframe[0].value["date"].tolist() == [str(last)]
+    # Editing the selected table cannot turn the calendar projection into a whole library.
+    page.selectbox(key="factor_browser_table").set_value("daily_bars").run()
+    assert "wb_daily" in page.selectbox(key="factor_browser_product").options
+    assert page.session_state["factor_browser_selection"].table == "calendar"
+    assert page.dataframe[0].value["date"].tolist() == [str(last)]
 
 
 def test_trading_rules_page_filters_rows_and_count_by_market(tmp_path, monkeypatch):
@@ -149,11 +276,22 @@ def test_browser_applies_selected_calendar_revision_to_rows_and_count(tmp_path, 
     assert native["is_trading_day"].tolist() == ["False"]
     page = open_factors(monkeypatch, tmp_path)
     monkeypatch.setenv("HETU_DATA_ROOT", str(store.root))
+    indexes = []
+    read_text = Path.read_text
+
+    def track_index(path, *args, **kwargs):
+        if path.name == "manifest.json" and path.parent.parent == store.root / "libraries":
+            indexes.append(path.parent.name)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", track_index)
     for source, expected in ((old, ["True"]), (independent, ["False", "True"]), (published, ["False"])):
         _browse(page, source, "calendar", code="", day=day)
         page.selectbox(key="factor_browser_product").set_value("sessions")
         page.selectbox(key="factor_browser_order_calendar").set_value("is_trading_day")
+        indexes.clear()
         _query(page)
+        assert indexes == ([] if source == old else [source.library_id])
         flags = page.dataframe[0].value["is_trading_day"].tolist()
         labels = page.selectbox(key="factor_browser_row").options
         print("calendar", source, "official", native.to_dict("records"), "page", flags, "choices", labels)
