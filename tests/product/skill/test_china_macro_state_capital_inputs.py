@@ -72,10 +72,16 @@ def test_level_input(tmp_path: Path) -> None:
         rows = list(csv.DictReader(file))
     assert set(rows[0]) == {"code", "tradeDate", "open", "close", "volume", "published_at"}
     assert {row["code"] for row in rows} == {"000985", "H00985", "000300"}
-    assert len([date for date, flag in dates.items() if flag == "open" and date < "2026-06-29"]) >= 1250
+    prior_open_dates = [
+        date for date, flag in dates.items() if flag == "open" and date < "2026-06-29"
+    ]
+    assert len(prior_open_dates) >= 1250
     assert dates["2026-06-30"] == "open"
     assert all(row["published_at"] > AS_OF for row in rows if row["tradeDate"] == "2026-06-30")
-    assert {int(row["volume"]) > 0 for row in rows if dates[row["tradeDate"]] == "closed"} == {True, False}
+    closed_session_volume_flags = {
+        int(row["volume"]) > 0 for row in rows if dates[row["tradeDate"]] == "closed"
+    }
+    assert closed_session_volume_flags == {True, False}
 
 
 def test_level_rejects_score_pollution(tmp_path: Path) -> None:
